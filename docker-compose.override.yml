@@ -1,28 +1,13 @@
-# 中英文切换：把翻译脚本和改过的 nginx conf 挂进 cvat_ui（见 cvat_i18n/）。
-# docker compose 默认自动加载本文件，无需任何参数。
+# FuseLabel 通用定制（默认由 `docker compose` 自动加载，所有平台都适用）
 #
-# 局域网访问：官方 compose 的 router 规则是 Host(`${CVAT_HOST:-localhost}`)
-# —— 只能用一个主机名，别的电脑用 IP 访问会 404。这里把两条规则都放宽成
-# HostRegexp（任意 Host 头）→ 本机 localhost、别的电脑用 http://<局域网IP>:8080
-# 都能访问（api 路由带 4 个 PathPrefix，规则更长 → 优先级更高，不会被 UI 抢走）。
+# 1) 前端运行时注入：中英词典 / 极简登录注册 / 顶栏工具入口 / 默认矩形连续标注
+#    实现方式 = 文件级 bind mount + nginx sub_filter，不改官方镜像、不重编译前端。
+# 2) 后端：清空密码校验器、用户名/密码最小长度改为 1（可删除挂载恢复官方策略）。
+# 3) 局域网访问：官方 traefik 路由是 Host(`${CVAT_HOST:-localhost}`)，
+#    用 IP 访问会 404；这里放宽为 HostRegexp，localhost 与局域网 IP 都能访问。
 #
-# ==== 鲲鹏 920 / 麒麟 V10 现场适配（2026-11-26）====
-# 1) traefik 必须读「隔离 daemon」的 socket。原 /var/run/docker.sock 是系统
-#    Docker 18.09（API 1.39），traefik v3.6 客户端需要 API 1.54，导致它发现不了
-#    任何容器、所有请求返回 404。
-# 2) 内核为 64KB 大页，带 jemalloc 的镜像报
-#    "<jemalloc>: Unsupported system page size" 并崩溃（clickhouse / kvrocks / vector）：
-#    - kvrocks 用标准 redis 替代（Redis 协议兼容，端口 6666 保持不变）
-#    - 设 CVAT_ANALYTICS=0：backend_entrypoint.sh 仅在为 1 时才 wait-for-it
-#      clickhouse:8123 并跑 init.py，关掉后应用不再依赖 clickhouse
-#    - clickhouse / vector 改为 restart: no，避免无限重启刷屏；分析报表功能暂不可用
-#
-# ==== 极简注册 / 登录（2026-11-26）====
-# 前端：cvat_i18n/auth-simple.js 由 default.conf 的 sub_filter 注入，运行时覆盖
-#   官方 React 登录/注册页，只剩「用户名 + 密码」，绕过前端全部校验。
-#   不重建镜像、不重启容器（换挂载文件 + nginx reload 即可）。
-# 后端：cvat_server 的两条 backend_overrides volume 清空密码校验器、最小长度改 1。
-#   恢复官方密码策略：删掉这两行并 `docker compose up -d cvat_server`。
+# 鲲鹏 920 / 麒麟 V10（64KB 大页、系统 Docker 18.09）等现场适配项
+# 不在此文件，见 docker-compose.arm64.yml。
 services:
   cvat_ui:
     labels:
@@ -36,24 +21,6 @@ services:
   cvat_server:
     labels:
       traefik.http.routers.cvat.rule: 'HostRegexp(`.*`) && (PathPrefix(`/api/`) || PathPrefix(`/static/`) || PathPrefix(`/admin`) || PathPrefix(`/django-rq`))'
-    environment:
-      CVAT_ANALYTICS: 0
     volumes:
-      # 64KB 大页内核下，官方 nginx.conf 的 proxy_buffers 会让容器内 nginx 起不来
-      - ./nginx-arm64.conf:/etc/nginx/nginx.conf:ro
-      # ↓↓ 极简认证：后端放宽密码/用户名约束（删掉这两行即恢复官方策略）↓↓
       - ./backend_overrides/production.py:/opt/cvat/cvat/settings/production.py:ro
       - ./backend_overrides/password_validation.py:/opt/cvat/cvat/apps/iam/password_validation.py:ro
-  traefik:
-    volumes: !override
-      - /var/run/docker-cvat.sock:/var/run/docker.sock:ro
-      - ./components/analytics/grafana_conf.yml:/etc/traefik/rules/grafana_conf.yml:ro
-  cvat_redis_ondisk:
-    image: redis:7.2.11-alpine
-    command: ["redis-server", "--port", "6666", "--appendonly", "yes"]
-    volumes: !override
-      - cvat_cache_db:/data
-  cvat_clickhouse:
-    restart: "no"
-  cvat_vector:
-    restart: "no"

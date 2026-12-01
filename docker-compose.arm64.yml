@@ -1,0 +1,37 @@
+# 鲲鹏 920 / 麒麟 V10（ARM64 + 64KB 大页 + 系统 Docker 18.09）现场适配
+#
+# 普通 x86 / 4KB 页环境【不要】加载本文件，`docker compose up -d` 即可。
+# 本环境需要显式合并三份配置：
+#   docker compose -f docker-compose.yml -f docker-compose.override.yml \
+#                  -f docker-compose.arm64.yml up -d
+#
+# 背景：
+# 1) traefik 必须读「隔离 daemon」的 socket。系统 /var/run/docker.sock 属于
+#    Docker 18.09（API 1.39），traefik v3.6 需要 API 1.54，否则发现不了容器、
+#    所有请求 404。隔离 daemon 的 socket 为 /var/run/docker-cvat.sock。
+# 2) 64KB 大页下带 jemalloc 的镜像报 "<jemalloc>: Unsupported system page size"
+#    并崩溃（clickhouse / kvrocks / vector）：
+#    - kvrocks 用标准 redis 替代（Redis 协议兼容，端口 6666 不变）
+#    - CVAT_ANALYTICS=0：backend 不再 wait clickhouse、不跑 init.py
+#    - clickhouse / vector 设为 restart: "no"，避免无限重启刷屏
+# 3) 官方 nginx.conf 的 proxy_buffers 会让容器内 nginx 起不来，换成
+#    nginx-arm64.conf。
+services:
+  cvat_server:
+    environment:
+      CVAT_ANALYTICS: 0
+    volumes:
+      - ./nginx-arm64.conf:/etc/nginx/nginx.conf:ro
+  traefik:
+    volumes: !override
+      - /var/run/docker-cvat.sock:/var/run/docker.sock:ro
+      - ./components/analytics/grafana_conf.yml:/etc/traefik/rules/grafana_conf.yml:ro
+  cvat_redis_ondisk:
+    image: redis:7.2.11-alpine
+    command: ["redis-server", "--port", "6666", "--appendonly", "yes"]
+    volumes: !override
+      - cvat_cache_db:/data
+  cvat_clickhouse:
+    restart: "no"
+  cvat_vector:
+    restart: "no"

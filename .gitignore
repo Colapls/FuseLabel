@@ -49,6 +49,11 @@ exports/
 *.pkl
 *.npy
 
+# README 界面截图（放行，覆盖上面的 *.png / *.jpg 忽略规则）
+!docs/
+!docs/images/
+!docs/images/*.png
+
 # 编辑器 / IDE
 .vscode/
 .idea/

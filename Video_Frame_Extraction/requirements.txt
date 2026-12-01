@@ -1,0 +1,11 @@
+# FuseLabel 拆帧 / CVAT 打包端依赖
+#
+# 建议用独立虚拟环境，且 WebUI 服务与拆帧子进程使用同一个解释器：
+#   python -m venv .venv
+#   .venv/bin/python -m pip install -r requirements.txt   # Windows: .venv\Scripts\python.exe
+#
+# cvat_sync.py 需要 PyYAML 读取标定 yaml；WebUI 子进程复用同一解释器。
+
+numpy
+opencv-python-headless
+PyYAML>=6.0,<7

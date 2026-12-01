@@ -1,0 +1,877 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>FuseLabel · DVS+RGB 拆帧可视化</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --page:        #0d0d0d;
+    --surface-1:   #1a1a19;
+    --surface-2:   #232322;
+    --text-primary:#f0efec;
+    --text-secondary:#c3c2b7;
+    --muted:       #898781;
+    --grid:        #2c2c2a;
+    --axis:        #383835;
+    --border:      rgba(255,255,255,0.10);
+    --series-on:   #3987e5;   /* 极性 ON  */
+    --series-off:  #e66767;   /* 极性 OFF */
+    --good:        #0ca30c;
+    --warning:     #fab219;
+    --critical:    #d03b3b;
+    --radius: 8px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--page); color: var(--text-primary);
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  h1 { font-size: 17px; margin: 0; font-weight: 600; }
+  h2 { font-size: 13px; margin: 0 0 10px; font-weight: 600; color: var(--text-secondary);
+       text-transform: uppercase; letter-spacing: .06em; }
+  header {
+    display: flex; align-items: baseline; gap: 14px; padding: 14px 20px;
+    border-bottom: 1px solid var(--border);
+  }
+  header .sub { color: var(--muted); font-size: 12.5px; }
+  main { display: grid; grid-template-columns: 380px 1fr; gap: 16px; padding: 16px 20px; align-items: start; }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--surface-1); border: 1px solid var(--border);
+            border-radius: var(--radius); padding: 14px; margin-bottom: 16px; }
+  label { display: block; font-size: 12px; color: var(--text-secondary); margin: 8px 0 4px; }
+  input[type=text], input[type=number], select {
+    width: 100%; padding: 7px 9px; background: var(--surface-2); color: var(--text-primary);
+    border: 1px solid var(--border); border-radius: 6px; font: inherit; font-size: 13px;
+  }
+  input:focus, select:focus { outline: 2px solid var(--series-on); outline-offset: -1px; }
+  .row { display: flex; gap: 8px; }
+  .row > * { flex: 1; }
+  button {
+    font: inherit; font-size: 13px; padding: 8px 12px; border-radius: 6px; cursor: pointer;
+    background: var(--surface-2); color: var(--text-primary); border: 1px solid var(--border);
+  }
+  button:hover { background: #2e2e2c; }
+  button.primary { background: var(--series-on); border-color: transparent; color: #fff; font-weight: 600; }
+  button.primary:hover { filter: brightness(1.1); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .muted { color: var(--muted); }
+  .small { font-size: 12px; }
+  .mono { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; }
+
+  /* 序列列表（一次只选一条） */
+  .seqlist { max-height: 260px; overflow: auto; border: 1px solid var(--border);
+             border-radius: 6px; background: var(--surface-2); }
+  .seqlist label { display: flex; align-items: center; gap: 8px; margin: 0; padding: 6px 9px;
+                   font-size: 12.5px; border-bottom: 1px solid rgba(255,255,255,.05); cursor: pointer; }
+  .seqlist label:hover { background: rgba(255,255,255,.04); }
+  .seqlist input { flex: none; }
+  .seqlist .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge { font-size: 11px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border);
+           color: var(--muted); }
+  .badge.bad { color: var(--critical); border-color: var(--critical); }
+
+  /* 日志 */
+  pre.log { margin: 0; max-height: 200px; overflow: auto; background: #111110;
+            border: 1px solid var(--border); border-radius: 6px; padding: 9px;
+            font: 12px/1.45 ui-monospace, Consolas, monospace; color: var(--text-secondary);
+            white-space: pre-wrap; word-break: break-all; }
+
+  /* 进度条 + 状态 */
+  .progress { height: 6px; border-radius: 999px; background: var(--surface-2);
+              overflow: hidden; margin-top: 10px; }
+  .progress > i { display: block; height: 100%; width: 0; background: var(--series-on);
+                  transition: width .25s ease; }
+  .progress.indet > i { width: 35%; animation: slide 1.1s ease-in-out infinite; }
+  @keyframes slide { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+  .status { margin-top: 6px; font-size: 12.5px; color: var(--text-secondary); }
+  .status b { color: var(--text-primary); }
+  .busy { animation: pulse 1.3s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .45; } }
+
+  /* 结果区 */
+  .split { display: grid; grid-template-columns: 240px 1fr; gap: 16px; align-items: start; }
+  @media (max-width: 1400px) { .split { grid-template-columns: 1fr; } }
+  .frames { max-height: 520px; overflow: auto; border: 1px solid var(--border);
+            border-radius: 6px; background: var(--surface-2); }
+  .frames button { display: block; width: 100%; text-align: left; border: 0; border-radius: 0;
+                   background: transparent; border-bottom: 1px solid rgba(255,255,255,.05);
+                   padding: 6px 9px; font-size: 12px; color: var(--text-secondary); }
+  .frames button:hover { background: rgba(255,255,255,.05); }
+  .frames button[aria-current=true] { background: rgba(57,135,229,.18); color: var(--text-primary);
+                                      box-shadow: inset 3px 0 0 var(--series-on); }
+  .imgs { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 900px) { .imgs { grid-template-columns: 1fr; } }
+  figure { margin: 0; background: var(--surface-2); border: 1px solid var(--border);
+           border-radius: 6px; padding: 8px; }
+  figure img { width: 100%; display: block; border-radius: 4px; background: #000; }
+  figcaption { font-size: 12px; color: var(--text-secondary); margin-top: 6px; }
+
+  /* 图表 */
+  .chartbox { background: var(--surface-1); border: 1px solid var(--border);
+              border-radius: var(--radius); padding: 12px; margin-top: 16px; }
+  .chartbox h3 { margin: 0 0 2px; font-size: 13.5px; font-weight: 600; }
+  .chartbox .cap { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+  canvas { width: 100%; display: block; }
+  .legend { display: flex; gap: 16px; font-size: 12px; color: var(--text-secondary);
+            margin-bottom: 6px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+  #tip { position: fixed; pointer-events: none; opacity: 0; transition: opacity .1s;
+         background: #000; border: 1px solid var(--border); border-radius: 6px;
+         padding: 6px 9px; font-size: 12px; color: var(--text-primary); z-index: 50;
+         box-shadow: 0 6px 20px rgba(0,0,0,.5); white-space: pre; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px;
+          font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--muted); font-weight: 500; }
+  details { margin-top: 10px; }
+  summary { cursor: pointer; color: var(--text-secondary); font-size: 12.5px; }
+  .stat { display: inline-block; margin-right: 22px; }
+  .stat b { display: block; font-size: 19px; font-weight: 600; }
+  .stat span { font-size: 11.5px; color: var(--muted); }
+  .err { color: var(--critical); font-size: 12.5px; white-space: pre-wrap; }
+
+  /* 序列时长 + 预览按钮 */
+  .seqlist label { gap: 6px; }
+  .seqlist .dur { flex: none; font-size: 11px; color: var(--text-secondary);
+                  font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .seqlist .pv { flex: none; padding: 2px 7px; font-size: 11px; line-height: 1.35;
+                 border-radius: 5px; white-space: nowrap; }
+  .seqlist .pv:hover { background: var(--series-on); color: #fff; }
+
+  /* 视频预览弹窗 */
+  .modal[hidden] { display: none; }
+  .modal { position: fixed; inset: 0; z-index: 100;
+           display: flex; align-items: center; justify-content: center; }
+  .modal-mask { position: absolute; inset: 0; background: rgba(0,0,0,.72); }
+  .modal-card { position: relative; width: min(1040px, 94vw); max-height: 92vh;
+                overflow: auto; background: var(--surface-1);
+                border: 1px solid var(--border); border-radius: 12px; padding: 14px;
+                box-shadow: 0 18px 60px rgba(0,0,0,.6); }
+  .modal-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 10px; }
+  .modal-head .ttl { flex: 1; min-width: 0; }
+  .modal-head b { display: block; font-size: 14px; word-break: break-all; }
+  .modal-card video { width: 100%; max-height: 70vh; display: block;
+                      background: #000; border-radius: 6px; }
+  .modal-note { margin-top: 8px; font-size: 12px; color: var(--muted); line-height: 1.65; }
+</style>
+</head>
+<body>
+<header>
+  <h1>FuseLabel · DVS+RGB 拆帧可视化</h1>
+  <span class="sub">33 ms 事件窗 · 因果配对 RGB · (2,H,W) 事件帧</span>
+</header>
+
+<main>
+  <!-- ============ 左栏：输入 ============ -->
+  <div>
+    <section>
+      <h2>数据源</h2>
+      <label for="dataRoot">数据根目录</label>
+      <div class="row">
+        <input type="text" id="dataRoot" class="mono">
+        <button id="scanBtn" style="flex:0 0 auto">扫描</button>
+      </div>
+      <p class="muted small" style="margin:10px 0 4px">
+        选择要拆的序列（<b>一次只能选一条</b>；一个序列 = 同名 <span class="mono">.raw</span> + <span class="mono">.mp4</span> + <span class="mono">.json</span>）
+      </p>
+      <div class="row" style="margin-bottom:8px">
+        <button id="selNone" class="small">清空选择</button>
+      </div>
+      <div class="seqlist" id="seqList"><p class="muted small" style="padding:9px">先扫描</p></div>
+    </section>
+
+    <section>
+      <h2>拆帧参数</h2>
+      <div class="row">
+        <div><label for="windowMs">窗口 (ms)</label>
+          <input type="number" id="windowMs" value="33" min="1" step="1"></div>
+        <div><label for="minEvents">最小事件数</label>
+          <input type="number" id="minEvents" value="10" min="0" step="1"></div>
+      </div>
+      <div class="row">
+        <div><label for="valRatio">验证集序列占比</label>
+          <input type="number" id="valRatio" value="0.2" min="0" max="0.9" step="0.05"></div>
+        <div><label for="guard">保护带 (序列)</label>
+          <input type="number" id="guard" value="1" min="0" step="1"></div>
+      </div>
+      <label for="outRoot">输出根目录</label>
+      <input type="text" id="outRoot" class="mono">
+      <p class="muted small" style="margin:6px 0 10px">每段视频一个目录，目录名 = 视频文件名（<span class="mono">…\<序列名>\</span>），重跑同一段会复用</p>
+      <button class="primary" id="runBtn" style="width:100%">开始拆帧</button>
+      <div class="progress indent" id="runProg" style="display:none"><i></i></div>
+      <div class="status" id="runStatus"></div>
+      <div id="envWarn" class="err" style="white-space:pre-wrap;margin-top:8px"></div>
+      <div id="envInfo" class="muted small" style="margin-top:6px"></div>
+      <div id="runErr" class="err" style="margin-top:8px"></div>
+      <pre class="log" id="log" style="margin-top:10px"></pre>
+    </section>
+
+    <section>
+      <h2>数据集</h2>
+      <label for="dsSel">输出根目录下的数据集</label>
+      <select id="dsSel"></select>
+      <div id="dsInfo" class="muted small" style="margin-top:8px"></div>
+    </section>
+
+    <section>
+      <h2>CVAT 任务打包</h2>
+      <p class="muted small" style="margin:0 0 8px">
+        CVAT <b>不能</b>直接上传 mp4 + raw（一个任务只吃一种媒体类型）。
+        这一步把抽好的数据集做成 CVAT 任务素材：<b>左 RGB / 右 DVS 并排等大</b>（各 1280×720），
+        下载 zip 后传到 CVAT 建任务。
+      </p>
+      <label for="packDs">要打包的数据集</label>
+      <select id="packDs"></select>
+      <label for="packSeq">要打包的序列（一次一条；zip 名 = 原视频文件名）</label>
+      <select id="packSeq"></select>
+      <div class="row" style="margin-top:8px">
+        <div style="flex:0 0 120px"><label for="packPerSeq">每序列帧数</label>
+          <input type="number" id="packPerSeq" value="20" min="1" step="1" disabled></div>
+        <div style="flex:1"><label for="packOut">任务输出目录</label>
+          <input type="text" id="packOut" class="mono"></div>
+      </div>
+      <div class="row" style="margin-top:8px;align-items:flex-end;gap:8px">
+        <div style="flex:0 0 auto;padding-bottom:8px">
+          <label style="display:flex;align-items:center;gap:6px;margin:0;white-space:nowrap">
+            <input type="checkbox" id="packAuto" checked> 自动计算帧数
+          </label>
+        </div>
+        <div style="flex:1"><label for="packRatio">打包比例</label>
+          <input type="number" id="packRatio" value="1.0" min="0.01" max="1" step="0.05"></div>
+        <div style="flex:1"><label for="packMax">帧数上限</label>
+          <input type="number" id="packMax" value="2000" min="1" step="1"></div>
+      </div>
+      <div id="packPlanBox" class="muted small"
+           style="margin:10px 0;padding:10px;background:var(--surface-2);border:1px solid var(--border);border-radius:6px;white-space:pre-wrap;line-height:1.65;min-height:64px">选择数据集后显示帧数计算…</div>
+      <button class="primary" id="packBtn" style="width:100%">打包 CVAT 任务</button>
+      <div class="progress indent" id="packProg" style="display:none"><i></i></div>
+      <div class="status" id="packStatus"></div>
+      <div id="packErr" class="err" style="white-space:pre-wrap;margin-top:8px"></div>
+      <pre class="log" id="packLog" style="margin-top:10px"></pre>
+      <div id="packDl" style="margin-top:8px"></div>
+    </section>
+  </div>
+
+  <!-- ============ 右栏：结果 ============ -->
+  <div>
+    <section>
+      <div class="row" style="align-items:end">
+        <div style="flex:2"><label for="seqSel">序列</label>
+          <select id="seqSel"></select></div>
+        <div style="flex:0 0 auto"><label style="visibility:hidden">预览</label>
+          <button id="seqPreviewBtn" title="弹窗预览该序列对应的原始 mp4">预览视频</button></div>
+        <div style="flex:1"><label for="viewSel">事件帧显示</label>
+          <select id="viewSel">
+            <option value="ev_preview">彩色预览（对数归一化）</option>
+            <option value="ev_raw">原始 16 位 PNG</option>
+          </select></div>
+      </div>
+      <div id="seqInfo" class="muted small" style="margin-top:10px"></div>
+    </section>
+
+    <section>
+      <div class="split">
+        <div>
+          <h2>窗口</h2>
+          <div class="frames" id="frameList"><p class="muted small" style="padding:9px">无</p></div>
+        </div>
+        <div>
+          <div id="winHead" class="muted small" style="margin-bottom:10px">选一个窗口</div>
+          <div class="imgs">
+            <figure><img id="imgRgb" alt="配对的 RGB 帧"><figcaption>因果配对 RGB 帧（窗末之后最近的一帧）</figcaption></figure>
+            <figure><img id="imgEv" alt="事件帧"><figcaption id="capEv">事件帧 (2,H,W)：上半 OFF、下半 ON</figcaption></figure>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="chartbox">
+      <h3>每窗事件数</h3>
+      <div class="cap">一个序列里各 33 ms 窗的事件量，OFF/ON 堆叠 —— 竖线为窗边界</div>
+      <div class="legend">
+        <span><i class="swatch" style="background:var(--series-off)"></i>OFF</span>
+        <span><i class="swatch" style="background:var(--series-on)"></i>ON</span>
+      </div>
+      <canvas id="chTimeline" height="190"></canvas>
+    </div>
+
+    <div class="chartbox">
+      <h3>事件流（选中窗）</h3>
+      <div class="cap">横轴 = 窗内时间 (µs)，纵轴 = 传感器 x 坐标；每个点是一个事件</div>
+      <div class="legend">
+        <span><i class="swatch" style="background:var(--series-off)"></i>OFF</span>
+        <span><i class="swatch" style="background:var(--series-on)"></i>ON</span>
+      </div>
+      <canvas id="chScatter" height="260"></canvas>
+    </div>
+
+    <div class="chartbox">
+      <h3>数据表</h3>
+      <div class="cap">图表的等价文本视图</div>
+      <details open><summary>窗口清单</summary>
+        <div style="max-height:300px;overflow:auto"><table id="tblFrames"></table></div>
+      </details>
+      <details><summary>选中窗的事件流（前 200 条）</summary>
+        <div style="max-height:300px;overflow:auto"><table id="tblEvents"></table></div>
+      </details>
+    </div>
+  </div>
+</main>
+
+<div id="tip"></div>
+
+<div id="videoModal" class="modal" hidden>
+  <div class="modal-mask" id="videoMask"></div>
+  <div class="modal-card">
+    <div class="modal-head">
+      <div class="ttl">
+        <b id="videoTitle">视频预览</b>
+        <div id="videoMeta" class="muted small"></div>
+      </div>
+      <button id="videoClose">关闭 (Esc)</button>
+    </div>
+    <video id="videoPlayer" controls preload="metadata" playsinline></video>
+    <div id="videoNote" class="modal-note"></div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const api = async (path, body) => {
+  const r = await fetch(path, body === undefined ? {} : {
+    method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body)});
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+};
+const C = {
+  on: '#3987e5', off: '#e66767', grid: '#2c2c2a', axis: '#383835',
+  muted: '#898781', text: '#f0efec', secondary: '#c3c2b7', surface: '#1a1a19'
+};
+const fmt = n => n.toLocaleString('en-US');
+const fmtDur = s => {
+  if (!s || !isFinite(s)) return '—';
+  const m = Math.floor(s / 60), r = s - m * 60;
+  return `${s.toFixed(2)} s · ${String(m).padStart(2,'0')}:${r.toFixed(1).padStart(4,'0')}`;
+};
+const fmtDurShort = s => (s && isFinite(s)) ? `${s.toFixed(2)} s` : '—';
+
+let SEQ = [];           // 扫描到的序列
+let CUR = { dir: '', seq: '', manifest: null, seqManifest: null, frames: [], videoMap: {} };
+let WIN = null;         // 选中的窗
+
+// ---------------------------------------------------------------- 配置
+async function loadConfig() {
+  const c = await api('/api/config');
+  $('dataRoot').value = c.data_root;
+  $('outRoot').value = c.out_root;
+  const env = c.env || {};
+  if (env.ok) {
+    $('envWarn').style.display = 'none';
+    $('envInfo').textContent = `解释器 ${env.python} · cv2 可用`;
+    $('envInfo').style.display = '';
+  } else {
+    $('envWarn').style.display = '';
+    $('envWarn').textContent = env.problems.join('\n');
+    $('envInfo').style.display = 'none';
+    $('runBtn').disabled = true;
+  }
+}
+async function saveConfig() {
+  await api('/api/config', {data_root: $('dataRoot').value, out_root: $('outRoot').value});
+}
+
+// ---------------------------------------------------------------- 视频预览弹窗
+function openVideo(name, path, meta) {
+  if (!path) return;
+  $('videoTitle').textContent = name;
+  const m = meta || {};
+  const bits = [];
+  if (m.duration_s) bits.push('时长 ' + fmtDur(m.duration_s));
+  if (m.width) bits.push(m.width + '×' + m.height);
+  if (m.n_frames) bits.push(fmt(m.n_frames) + ' 帧 · ' + (m.fps || 0).toFixed(2) + ' fps');
+  if (m.size_bytes) bits.push((m.size_bytes / 1048576).toFixed(1) + ' MB');
+  $('videoMeta').textContent = bits.join('  ·  ');
+  $('videoNote').textContent = m.moov_at_tail
+    ? '该 mp4 的索引（moov）位于文件尾部：首次打开会先读取尾部索引，可能需要几秒。播放与拖动进度条依赖服务器的 HTTP Range 支持。'
+    : '预览的是原始采集 mp4，用于确认当前选定的序列；视频由本地服务以 Range 方式流式提供，不会整文件载入内存。';
+  const v = $('videoPlayer');
+  v.src = '/api/video?path=' + encodeURIComponent(path);
+  v.currentTime = 0;
+  $('videoModal').hidden = false;
+  try { const p = v.play(); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+}
+function closeVideo() {
+  const v = $('videoPlayer');
+  try { v.pause(); } catch (e) {}
+  v.removeAttribute('src');
+  try { v.load(); } catch (e) {}
+  $('videoModal').hidden = true;
+}
+$('videoClose').onclick = closeVideo;
+$('videoMask').onclick = closeVideo;
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && !$('videoModal').hidden) closeVideo();
+});
+
+// ---------------------------------------------------------------- 扫描
+async function scan() {
+  const root = $('dataRoot').value.trim();
+  $('seqList').innerHTML = '<p class="muted small" style="padding:9px">扫描中…（同时读取各 mp4 时长）</p>';
+  const r = await api('/api/scan', {root});
+  SEQ = r.sequences;
+  if (!SEQ.length) {
+    $('seqList').innerHTML = '<p class="muted small" style="padding:9px">该目录下没找到 .raw</p>';
+    return;
+  }
+  $('seqList').innerHTML = SEQ.map((s, i) => `
+    <label>
+      <input type="radio" name="seqPick" value="${i}">
+      <span class="nm mono" title="${s.raw}">${s.name}</span>
+      <span class="dur" title="源视频时长">${s.video ? fmtDur(s.video.duration_s) : '—'}</span>
+      ${s.mp4 ? `<button type="button" class="pv" data-pv="${i}" title="弹窗预览该序列的 mp4">预览</button>`
+              : '<span class="badge bad">缺 mp4</span>'}
+      <span class="badge">${(s.raw_bytes/1048576).toFixed(1)} MB</span>
+    </label>`).join('');
+  $('seqList').querySelectorAll('button[data-pv]').forEach(b => {
+    b.onclick = (e) => {
+      e.preventDefault(); e.stopPropagation();   // 别把 label 的勾选一起触发了
+      const s = SEQ[+b.dataset.pv];
+      if (s && s.mp4) openVideo(s.name, s.mp4, s.video);
+    };
+  });
+}
+$('scanBtn').onclick = async () => { await saveConfig(); await scan(); };
+$('selNone').onclick = () => $('seqList').querySelectorAll('input').forEach(i => i.checked = false);
+
+// ---------------------------------------------------------------- 拆帧
+function setProgress(id, text, pct, busy) {
+  const bar = $(id + 'Prog');
+  if (!bar) return;
+  bar.style.display = text ? 'block' : 'none';
+  bar.classList.toggle('indet', busy === true);
+  bar.querySelector('i').style.width = (pct == null ? 100 : pct) + '%';
+  const st = $(id + 'Status');
+  if (st) { st.innerHTML = text || ''; st.classList.toggle('busy', busy === true); }
+}
+
+$('runBtn').onclick = async () => {
+  $('runErr').textContent = '';
+  const picks = [...$('seqList').querySelectorAll('input:checked')]
+    .map(i => SEQ[+i.value].raw).slice(0, 1);   // 单选：一次只拆一条
+  if (!picks.length) { $('runErr').textContent = '请选择一个序列（一次只能拆一条）'; return; }
+  await saveConfig();
+  const btn = $('runBtn'); btn.disabled = true; $('log').textContent = '';
+  let env;
+  try { env = (await api('/api/config')).env; } catch (e) { /* 拿不到就照常跑 */ }
+  if (env && !env.ok) {
+    $('runErr').textContent = env.problems.join('\n');
+    btn.disabled = false;
+    return;
+  }
+  setProgress('run', `正在拆帧 <b>${picks.length}</b> 段（每段一个目录，名字跟视频一致）…`, null, true);
+  let job;
+  try {
+    job = await api('/api/run', {
+      seqs: picks,
+      out_root: $('outRoot').value.trim(),
+      window_ms: +$('windowMs').value,
+      min_events: +$('minEvents').value,
+      val_ratio: +$('valRatio').value,
+      guard: +$('guard').value,
+    });
+  } catch (e) { $('runErr').textContent = e.message; btn.disabled = false; setProgress('run', ''); return; }
+
+  const poll = setInterval(async () => {
+    const j = await api('/api/job?id=' + job.id);
+    $('log').textContent = j.log.join('\n');
+    $('log').scrollTop = $('log').scrollHeight;
+    if (j.state === 'running') {
+      const p = j.progress || '';
+      const pct = (j.pct == null) ? null : j.pct;
+      setProgress('run', p ? `正在拆帧 · <b>${p}</b>` : '正在拆帧…', pct, pct == null);
+    }
+    if (j.state !== 'running') {
+      clearInterval(poll); btn.disabled = false;
+      $('log').textContent += `\n--- ${j.state} (exit ${j.returncode}) ---`;
+      const n = (j.datasets || []).length;
+      if (j.state === 'done') {
+        setProgress('run', `拆完 <b>${n}</b> 段 → <span class="mono">${$('outRoot').value.trim()}</span>`, 100, false);
+        await loadDatasets();
+        if (j.out_dir) { $('dsSel').value = j.out_dir; await openDataset(j.out_dir); }
+      } else {
+        setProgress('run', '❌ 失败，看下面的日志', 100, false);
+      }
+    }
+  }, 700);
+};
+
+// ---------------------------------------------------------------- 数据集
+async function loadDatasets() {
+  const r = await api('/api/datasets?root=' + encodeURIComponent($('outRoot').value.trim()));
+  const opts = r.datasets.map(d =>
+    `<option value="${d.path}">${d.name} · ${d.n_sequences} 序列 / ${fmt(d.n_windows)} 窗</option>`).join('')
+    || '<option value="">（还没有数据集）</option>';
+  $('dsSel').innerHTML = opts;
+  const pack = $('packDs');
+  const keep = pack.value;
+  pack.innerHTML = opts;
+  pack.value = keep || ($('dsSel').value || '');
+  refreshPackPlan();
+}
+$('dsSel').onchange = () => openDataset($('dsSel').value);
+$('seqSel').onchange = () => openSeq($('seqSel').value);
+$('packDs').onchange = () => { $('dsSel').value = $('packDs').value; openDataset($('packDs').value); };
+$('packSeq').onchange = refreshPackPlan;
+
+// ---------------------------------------------------------------- 帧数自动计算
+async function refreshPackPlan() {
+  const dir = $('packDs').value;
+  const seq = $('packSeq').value;
+  const box = $('packPlanBox');
+  if (!dir) { box.textContent = '选择数据集后显示帧数计算…'; return; }
+  if (!seq) { box.textContent = '该数据集没有可打包的序列'; return; }
+  const auto = $('packAuto').checked;
+  const ratio = auto ? (+$('packRatio').value || 1) : 1;
+  const max = +$('packMax').value || 2000;
+  box.textContent = '正在按完整视频帧数计算…';
+  try {
+    const p = await api('/api/pack-plan?dir=' + encodeURIComponent(dir)
+      + '&seq=' + encodeURIComponent(seq)
+      + '&ratio=' + encodeURIComponent(ratio)
+      + '&max=' + encodeURIComponent(max)
+      + '&min=1&layout=side-by-side');
+    CUR.packPlan = p;
+    const per = Object.entries(p.per_seq || {})
+      .map(([s, v]) => `    ${s}：ceil(${fmt(v.n_unique_rgb)} × ${p.ratio.toFixed(2)}) = ${fmt(v.n_pack)} 帧`)
+      .join('\n');
+    box.textContent = [
+      `完整视频   ${fmt(p.n_video_frames)} 帧  ·  ${p.duration_s.toFixed(3)} s  ·  ${p.fps.toFixed(4)} fps`,
+      `事件窗     ${fmt(p.n_windows)} 个  ·  ${p.window_us/1000} ms/窗  ·  等效 ${(1e6/p.window_us).toFixed(2)} fps`,
+      `去重画面   ${fmt(p.n_unique_rgb)} 张（复用 ${p.reuse_ratio.toFixed(2)} 窗/帧）`,
+      `→ 打包     ${fmt(p.n_pack)} 帧`,
+      '',
+      `计算：clamp(ceil(${fmt(p.n_unique_rgb)} × ${p.ratio.toFixed(2)}), ${p.min_frames}, ${p.max_frames}) = ${fmt(p.n_pack)}`,
+      ...(per ? ['逐序列：', per] : []),
+      '',
+      `全量真值：打包全部画面 → CVAT Track 插值 → 回填全部 ${fmt(p.n_windows)} 个事件窗`,
+      '布局：左 RGB / 右 DVS 并排等大（各 1280×720）'
+    ].join('\n');
+    if (auto) $('packPerSeq').value = p.n_pack;
+  } catch (e) {
+    box.textContent = '帧数计算失败：' + e.message;
+  }
+}
+$('packAuto').onchange = () => {
+  const auto = $('packAuto').checked;
+  $('packPerSeq').disabled = auto;
+  $('packRatio').disabled = !auto;
+  refreshPackPlan();
+};
+$('packRatio').onchange = refreshPackPlan;
+$('packMax').onchange = refreshPackPlan;
+
+// ---------------------------------------------------------------- 打包 CVAT 任务
+$('packBtn').onclick = async () => {
+  $('packErr').textContent = '';
+  $('packDl').innerHTML = '';
+  const dataset = $('packDs').value;
+  const seq = $('packSeq').value;
+  if (!dataset) { $('packErr').textContent = '请先选数据集'; return; }
+  if (!seq) { $('packErr').textContent = '该数据集没有可打包的序列'; return; }
+  const zipName = seq + '.zip';   // 任务名 = 原序列（视频）文件名
+  const btn = $('packBtn'); btn.disabled = true; $('packLog').textContent = '';
+  setProgress('pack', `正在打包 <b>${zipName}</b>…`, null, true);
+  let job;
+  try {
+    job = await api('/api/pack', {
+      dataset: dataset,
+      seq: seq,
+      out_dir: $('packOut').value.trim(),
+      auto_frames: $('packAuto').checked,
+      per_seq: +$('packPerSeq').value,
+      frame_ratio: +$('packRatio').value || 1,
+      max_frames: +$('packMax').value || 2000,
+      min_frames: 1,
+      layout: 'side-by-side'
+    });
+  } catch (e) { $('packErr').textContent = e.message; btn.disabled = false; setProgress('pack', ''); return; }
+
+  const poll = setInterval(async () => {
+    const j = await api('/api/job?id=' + job.id);
+    $('packLog').textContent = j.log.join('\n');
+    $('packLog').scrollTop = $('packLog').scrollHeight;
+    if (j.state === 'running') {
+      setProgress('pack', '正在打包…（每帧要重算事件面板）', null, true);
+    }
+    if (j.state !== 'running') {
+      clearInterval(poll); btn.disabled = false;
+      $('packLog').textContent += `\n--- ${j.state} (exit ${j.returncode}) ---`;
+      if (j.state === 'done') {
+        setProgress('pack', `打包完成 → <b>${zipName}</b>`, 100, false);
+        const np = (CUR.packPlan && CUR.packPlan.n_pack) || '见 tasks.csv';
+        $('packDl').innerHTML =
+          `<a href="/api/download?id=${job.id}" download ` +
+          `style="display:inline-block;padding:9px 14px;border-radius:8px;` +
+          `background:var(--series-on);color:#fff;font-weight:600">下载 ${zipName}</a>` +
+          `<div class="muted small" style="margin-top:8px;line-height:1.7">` +
+          `CVAT 建「图片任务」上传 zip，帧数填 <b>${np}</b>；` +
+          `高级配置把 <b>Task mode</b> 设为 <b>Interpolation</b>（有序序列），` +
+          `用 <b>Track</b> 模式标关键帧，CVAT 自动插值到全部帧。` +
+          `导出 <span class="mono">CVAT for images 1.1</span> 后运行 ` +
+          `<span class="mono">cvat_sync.py convert</span>，即得全部事件窗的全量真值。` +
+          `</div>`;
+      } else {
+        setProgress('pack', '❌ 失败，看下面的日志', 100, false);
+      }
+    }
+  }, 700);
+};
+
+async function openDataset(dir) {
+  if (!dir) return;
+  CUR.dir = dir;
+  // 任务输出目录默认放在数据集旁边：<输出根>/cvat_tasks
+  if (!$('packOut').value.trim()) {
+    const parent = dir.replace(/[\\/][^\\/]+$/, '');
+    $('packOut').value = (parent ? parent.replace(/[\\/]+$/, '') + '/' : '') + 'cvat_tasks';
+  }
+  const m = await api('/api/dataset?dir=' + encodeURIComponent(dir));
+  CUR.manifest = m;
+  try {
+    CUR.videoMap = (await api('/api/seq-meta?dir=' + encodeURIComponent(dir))).sequences || {};
+  } catch (e) { CUR.videoMap = {}; }
+  const names = Object.keys(m.sequences || {});
+  // 打包序列单选：一个序列 = 一个 CVAT 任务，zip 名就是这条视频的文件名
+  const keepSeq = $('packSeq').value;
+  $('packSeq').innerHTML = names.map(n => `<option value="${n}">${n}</option>`).join('')
+    || '<option value="">（该数据集没有序列）</option>';
+  $('packSeq').value = names.includes(keepSeq) ? keepSeq : (names[0] || '');
+  $('dsInfo').innerHTML = `窗口 ${fmt(m.window_us/1000)} ms · 最小事件 ${m.min_events} · ` +
+    `train ${(m.splits?.train||[]).length} / val ${(m.splits?.val||[]).length} / ` +
+    `excluded ${(m.splits?.excluded||[]).length} · 耗时 ${m.elapsed_s}s`;
+  $('seqSel').innerHTML = names.map(n => {
+    const vm = CUR.videoMap[n] || {};
+    return `<option value="${n}">${n} · ${fmt(m.sequences[n].n_valid_windows)} 窗 · ${fmtDurShort(vm.duration_s)}</option>`;
+  }).join('');
+  if (names.length) await openSeq(names[0]);
+  await refreshPackPlan();
+}
+
+async function openSeq(name) {
+  CUR.seq = name;
+  const vm = (CUR.videoMap && CUR.videoMap[name]) || {};
+  const pvBtn = $('seqPreviewBtn');
+  pvBtn.disabled = !vm.video_path;
+  pvBtn.title = vm.video_path
+    ? '弹窗预览：' + vm.video_path
+    : '未找到该序列对应的 mp4（检查数据根目录下是否有同名视频）';
+  pvBtn.onclick = () => { if (vm.video_path) openVideo(name, vm.video_path, vm.video); };
+  // 序列级错误（如缺 mp4）记在数据集 manifest 里，且不会写 manifests/<seq>.json
+  const seqErr = CUR.manifest?.sequences?.[name]?.error;
+  let s;
+  try {
+    s = await api('/api/seq?dir=' + encodeURIComponent(CUR.dir) + '&seq=' + encodeURIComponent(name));
+  } catch (e) {
+    CUR.frames = [];
+    $('seqInfo').innerHTML = `<span class="err">${seqErr || e.message}</span>`;
+    $('frameList').innerHTML = '<p class="muted small" style="padding:9px">无窗口</p>';
+    $('winHead').textContent = '选一个窗口';
+    $('imgRgb').removeAttribute('src'); $('imgEv').removeAttribute('src');
+    drawTimeline();
+    return;
+  }
+  CUR.seqManifest = s;
+  CUR.frames = s.frames || [];
+  const tb = s.timebase || {};
+  const err = seqErr ? ` · <span class="err">${seqErr}</span>` : '';
+  $('seqInfo').innerHTML =
+    `传感器 ${s.sensor?.join('×')} · RGB ${s.rgb_resolution?.join('×')} @ ${s.fps?.toFixed(4)} fps · ` +
+    `有效窗 ${fmt(s.n_valid_windows)}/${fmt(s.n_windows)}（跳过空窗 ${fmt(s.n_skipped_windows)}）· ` +
+    `事件总数 ${fmt(s.n_events_total)} · offset ${tb.offset_us} µs · ` +
+    `残差 ${tb.first_event_minus_dvs_start_us} µs · ` +
+    `视频时长 <b>${fmtDur(vm.duration_s)}</b>` + err;
+  $('frameList').innerHTML = CUR.frames.map(f =>
+    `<button data-id="${f.id}">#${String(f.id).padStart(6,'0')} · ${fmt(f.n_events)} 事件` +
+    ` · rgb ${f.rgb_frame_index}</button>`).join('') || '<p class="muted small" style="padding:9px">无窗口</p>';
+  $('frameList').querySelectorAll('button').forEach(b =>
+    b.onclick = () => selectWindow(+b.dataset.id));
+  drawTimeline();
+  fillTableFrames();
+  CUR.ev = null;
+  if (CUR.frames.length) selectWindow(0);
+  else { $('winHead').textContent = '选一个窗口'; }
+}
+
+async function selectWindow(id) {
+  WIN = CUR.frames.find(f => f.id === id);
+  if (!WIN) return;
+  $('frameList').querySelectorAll('button').forEach(b =>
+    b.setAttribute('aria-current', String(+b.dataset.id === id)));
+  const q = `dir=${encodeURIComponent(CUR.dir)}&seq=${encodeURIComponent(CUR.seq)}&id=${id}`;
+  $('imgRgb').src = `/api/img?${q}&kind=rgb`;
+  $('imgEv').src = `/api/img?${q}&kind=${$('viewSel').value}`;
+  $('winHead').innerHTML =
+    `窗口 #${String(id).padStart(6,'0')} · 事件 ${fmt(WIN.n_events)}（ON ${fmt(WIN.n_on)} / OFF ${fmt(WIN.n_off)}）· ` +
+    `时间 ${WIN.window_start_us}–${WIN.window_end_us} µs · RGB 帧 ${WIN.rgb_frame_index} ` +
+    `@ ${WIN.rgb_time_us} µs · 同步误差 ${WIN.sync_gap_us} µs`;
+  const ev = await api('/api/events?' + q);
+  CUR.ev = ev;
+  drawScatter(ev);
+  fillTableEvents(ev);
+}
+$('viewSel').onchange = () => { if (WIN) selectWindow(WIN.id); };
+
+// ---------------------------------------------------------------- 图表
+function prep(cv) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth, h = cv.clientHeight;
+  cv.width = w * dpr; cv.height = h * dpr;
+  // 必须显式锁 CSS 高度：canvas 的 height 属性会同时决定布局高度，
+  // 不锁的话每次重绘都会把布局高度再乘一次 dpr，画布越画越高。
+  cv.style.height = h + 'px';
+  const ctx = cv.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  ctx.font = '11px system-ui, sans-serif';
+  return { ctx, w, h };
+}
+const tip = $('tip');
+function showTip(ev, text) {
+  tip.textContent = text;
+  tip.style.opacity = 1;
+  tip.style.left = Math.min(ev.clientX + 14, window.innerWidth - tip.offsetWidth - 8) + 'px';
+  tip.style.top = (ev.clientY + 14) + 'px';
+}
+const hideTip = () => tip.style.opacity = 0;
+
+function drawTimeline() {
+  const cv = $('chTimeline'); const { ctx, w, h } = prep(cv);
+  const F = CUR.frames;
+  const M = { l: 52, r: 12, t: 10, b: 26 };
+  const pw = w - M.l - M.r, ph = h - M.t - M.b;
+  if (!F.length || pw <= 0) return;
+  const max = F.reduce((a, f) => Math.max(a, f.n_events), 0) || 1;
+  const ymax = Math.ceil(max / 100) * 100 || 100;
+  // 网格 + 轴
+  ctx.strokeStyle = C.grid; ctx.lineWidth = 1; ctx.fillStyle = C.muted;
+  ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+  for (let v = 0; v <= ymax; v += ymax / 4) {
+    const y = M.t + ph - (v / ymax) * ph;
+    ctx.beginPath(); ctx.moveTo(M.l, y); ctx.lineTo(w - M.r, y); ctx.stroke();
+    ctx.fillText(fmt(v), M.l - 7, y);
+  }
+  ctx.strokeStyle = C.axis; ctx.beginPath();
+  ctx.moveTo(M.l, M.t); ctx.lineTo(M.l, M.t + ph); ctx.lineTo(w - M.r, M.t + ph); ctx.stroke();
+  // 柱（OFF 在下、ON 在上，2px 间隙）
+  const bw = Math.max(1, Math.min(18, pw / F.length - 2));
+  const gap = 2;
+  F.forEach((f, i) => {
+    const x = M.l + (i + 0.5) * (pw / F.length) - bw / 2;
+    const hOff = (f.n_off / ymax) * ph, hOn = (f.n_on / ymax) * ph;
+    ctx.fillStyle = C.off;
+    ctx.fillRect(x, M.t + ph - hOff, bw, Math.max(0, hOff - gap));
+    ctx.fillStyle = C.on;
+    ctx.fillRect(x, M.t + ph - hOff - hOn, bw, Math.max(0, hOn - (f.n_off ? gap : 0)));
+    f._x = x; f._bw = bw;
+  });
+  // x 轴标签
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top'; ctx.fillStyle = C.muted;
+  ctx.fillText(`窗 0`, M.l + 8, M.t + ph + 7);
+  ctx.fillText(`窗 ${F.length - 1}`, w - M.r - 12, M.t + ph + 7);
+  ctx.textAlign = 'left'; ctx.fillText('事件数', 4, M.t - 2);
+  // hover
+  cv.onmousemove = e => {
+    const r = cv.getBoundingClientRect(), mx = e.clientX - r.left;
+    let hit = null;
+    for (const f of F) if (f._x <= mx && mx <= f._x + f._bw) { hit = f; break; }
+    if (!hit) { hideTip(); return; }
+    showTip(e, `窗 #${hit.id}\n事件 ${fmt(hit.n_events)}\nON ${fmt(hit.n_on)} / OFF ${fmt(hit.n_off)}\n` +
+               `时间 ${hit.window_start_us}–${hit.window_end_us} µs\nsync gap ${hit.sync_gap_us} µs`);
+  };
+  cv.onmouseleave = hideTip;
+}
+
+function drawScatter(ev) {
+  const cv = $('chScatter'); const { ctx, w, h } = prep(cv);
+  const M = { l: 48, r: 12, t: 10, b: 28 };
+  const pw = w - M.l - M.r, ph = h - M.t - M.b;
+  const n = ev.t_rel.length;
+  if (!n) return;
+  const tmax = ev.t_rel.reduce((a, b) => Math.max(a, b), 0) || 1;
+  const xs = ev.x, xmax = xs.reduce((a, b) => Math.max(a, b), 0) || 1;
+  // 网格
+  ctx.strokeStyle = C.grid; ctx.fillStyle = C.muted;
+  ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+  for (let i = 0; i <= 4; i++) {
+    const y = M.t + ph - (i / 4) * ph;
+    ctx.beginPath(); ctx.moveTo(M.l, y); ctx.lineTo(w - M.r, y); ctx.stroke();
+    ctx.fillText(Math.round(xmax - (i / 4) * xmax), M.l - 7, y);
+  }
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  for (let i = 0; i <= 4; i++) {
+    const x = M.l + (i / 4) * pw;
+    ctx.fillText(Math.round((i / 4) * tmax), x, M.t + ph + 6);
+  }
+  ctx.strokeStyle = C.axis; ctx.beginPath();
+  ctx.moveTo(M.l, M.t); ctx.lineTo(M.l, M.t + ph); ctx.lineTo(w - M.r, M.t + ph); ctx.stroke();
+  ctx.textAlign = 'left'; ctx.fillStyle = C.muted; ctx.fillText('x 坐标', 4, M.t - 2);
+  ctx.textAlign = 'right'; ctx.fillText('窗内时间 µs', w - M.r, M.t + ph + 6);
+  // 点
+  const pts = [];
+  for (const pol of [1, -1]) {
+    ctx.fillStyle = pol > 0 ? C.on : C.off;
+    ctx.globalAlpha = 0.75;
+    for (let i = 0; i < n; i++) {
+      if (ev.p[i] !== pol) continue;
+      const px = M.l + (ev.t_rel[i] / tmax) * pw;
+      const py = M.t + ph - (ev.x[i] / xmax) * ph;
+      ctx.fillRect(px - 1, py - 1, 2, 2);
+      pts.push([px, py, i]);
+    }
+    ctx.globalAlpha = 1;
+  }
+  cv.onmousemove = e => {
+    const r = cv.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+    let best = null, bd = 64;
+    for (const p of pts) { const d = (p[0]-mx)**2 + (p[1]-my)**2; if (d < bd) { bd = d; best = p; } }
+    if (!best) { hideTip(); return; }
+    const i = best[2];
+    showTip(e, `t_rel ${ev.t_rel[i]} µs\nx ${ev.x[i]}  y ${ev.y[i]}\n${ev.p[i] > 0 ? 'ON' : 'OFF'}`);
+  };
+  cv.onmouseleave = hideTip;
+}
+
+// ---------------------------------------------------------------- 表格
+function fillTableFrames() {
+  const head = '<tr><th>窗</th><th>事件</th><th>ON</th><th>OFF</th><th>rgb 帧</th><th>sync gap µs</th></tr>';
+  $('tblFrames').innerHTML = head + CUR.frames.map(f =>
+    `<tr><td>${f.id}</td><td>${fmt(f.n_events)}</td><td>${fmt(f.n_on)}</td><td>${fmt(f.n_off)}</td>` +
+    `<td>${f.rgb_frame_index}</td><td>${f.sync_gap_us}</td></tr>`).join('');
+}
+function fillTableEvents(ev) {
+  const head = '<tr><th>#</th><th>t_rel µs</th><th>x</th><th>y</th><th>极性</th></tr>';
+  const rows = [];
+  for (let i = 0; i < Math.min(200, ev.t_rel.length); i++) {
+    rows.push(`<tr><td>${i}</td><td>${ev.t_rel[i]}</td><td>${ev.x[i]}</td><td>${ev.y[i]}</td>` +
+               `<td>${ev.p[i] > 0 ? 'ON' : 'OFF'}</td></tr>`);
+  }
+  $('tblEvents').innerHTML = head + rows.join('');
+}
+
+// ---------------------------------------------------------------- 启动
+(async () => {
+  await loadConfig();
+  await loadDatasets();
+  if ($('dsSel').value) await openDataset($('dsSel').value);
+  window.addEventListener('resize', () => {
+    drawTimeline();
+    if (CUR.ev) drawScatter(CUR.ev);
+  });
+})();
+</script>
+</body>
+</html>
