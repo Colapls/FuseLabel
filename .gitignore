@@ -1,0 +1,56 @@
+# 环境变量与凭据（严禁提交）
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_ed25519*
+id_rsa*
+credentials*
+*credential*
+askpass*
+*_secret*
+*.p12
+*.pfx
+
+# 备份 / 临时 / 日志
+*.bak*
+*.log
+*.tmp
+*.tgz
+*.tar.gz
+*.orig
+*.rej
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
+
+# 数据与标注产物（体积大且可能含敏感信息）
+data/
+datasets/
+dataset/
+annotations/
+output/
+exports/
+*.mp4
+*.avi
+*.raw
+*.h5
+*.hdf5
+*.zip
+*.rar
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.tif
+*.tiff
+*.pkl
+*.npy
+
+# 编辑器 / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
