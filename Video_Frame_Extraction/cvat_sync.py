@@ -15,17 +15,26 @@ CVAT 是给评测集做人工标注用的。这里只干两件事：
   * FRED 序列：RGB 与事件帧同为 1280x720 且逐帧 1:1，坐标直接通用。
 
 **左右画面（并排等大）**：
-每个素材帧做成一张 2560x720 的画布：左边是仿射到 DVS 网格的 RGB（1280x720），
-右边是同一时刻的 DVS 极性面板（1280x720）。两幅画面**像素尺寸完全一致**，
+每个素材帧做成一张 2560x720 的画布：左边是同一时刻的 DVS 极性面板（1280x720），
+右边是仿射到 DVS 网格的 RGB（1280x720）。两幅画面**像素尺寸完全一致**，
 都在同一个 CVAT 画布里，天然按帧同步，不依赖 CVAT 的 contextual image 面板
 （那个面板的显示尺寸由 CVAT 前端控制，无法保证等大）。
-在左侧或右侧画标注都可以：右侧画的会在 convert 时自动平移 -1280 归回 DVS 网格。
+**标注口径：只在左侧 DVS 上画框** —— DVS 才是算法掩膜所在的坐标系，
+右侧 RGB 仅用于对照确认目标类别（RGB 视场比 DVS 小，黑边区域一律以 DVS 为准）。
+右半边画的框会在 convert 时自动平移 -1280 归回 DVS 网格。
 
 时间同步：数据集里的事件窗是 33 ms 网格（默认 window_ms=33），而 RGB 约
 13.75 fps（72.7 ms 一帧），所以「某个事件窗配哪张 RGB」并不是同一时刻
 （管线用的是因果配对，滞后 0~76 ms）。关联图**不以事件窗为准，而是以 RGB
 帧的曝光时刻为准**：取 [T_rgb-win/2, T_rgb+win/2) 的事件重新积分，保证
 左右两幅图说的是同一瞬间。
+
+**分段打包（group_size）**：
+CVAT 的 `chunk_size` 是按**单帧面积**自动算的（2560x720 -> 每块 40 帧），
+浏览器会累积已加载的 chunk，所以浏览器内存是**随任务总帧数**增长的。
+因此长序列不做一个大任务，而是按**连续时间**切成若干段，每段一个 CVAT 任务
+（默认每段 100 帧）。分段而不是抽样：每个 RGB 画面仍被打包（只是分到不同段），
+`window_group` 扩散后**仍覆盖全部事件窗**，全量真值不打折。
 
 **帧数自动计算 + 全量真值（2026-11-27）**：
   * 打包帧数不再写死 20，而是从 manifests 实测读出完整视频帧数、事件窗总数、
@@ -58,6 +67,7 @@ import shutil
 import sys
 import zipfile
 from pathlib import Path
+from typing import Optional
 
 import cv2
 import numpy as np
@@ -74,6 +84,10 @@ DVS_H = 720
 DEFAULT_RATIO = 1.0
 DEFAULT_MAX_FRAMES = 2000
 DEFAULT_MIN_FRAMES = 1
+# 每段（= 一个 CVAT 任务）的帧数上限。CVAT 的 chunk_size 按单帧面积自动算
+# （2560x720 -> 40 帧/块），浏览器会累积已加载 chunk，内存随任务总帧数增长，
+# 所以长序列按连续时间切成若干段，每段一个任务。
+DEFAULT_GROUP_SIZE = 100
 
 # ---------------------------------------------------------------- 标注形状
 # 一个 shape = {label, shape, points[[x,y],..], bbox[x1,y1,x2,y2]}
@@ -122,8 +136,32 @@ def read_cvat_xml(path: Path):
     CVAT 的 `TaskMode.INTERPOLATION` 对 images 任务同样有效
     （后端 models.py: "task is an ordered sequence of MediaType elements"），
     所以多图任务也能用 Track。
+
+    **path 可以是文件，也可以是目录**：目录里所有 `*.zip` / `*.xml` 都会被
+    读进来并按图片名合并。分段打包后一个序列有多个 CVAT 任务，各自导出的
+    zip 放一起即可一次 convert 完。
     """
     import xml.etree.ElementTree as ET
+    path = Path(path)
+    if path.is_dir():
+        zips = sorted([p for p in path.rglob("*.zip") if p.is_file()])
+        xmls = sorted([p for p in path.rglob("*.xml") if p.is_file()])
+        if not zips and not xmls:
+            raise SystemExit(f"{path} 里没有找到任何导出的 zip / xml")
+        merged = {}
+        # zip 优先（CVAT 导出的原生形态）；同名图片已存在时 xml 不再重复叠加，
+        # 否则同一个任务解压出的 annotations.xml 会把形状数翻倍。
+        for f in zips:
+            for k, v in read_cvat_xml(f).items():
+                merged.setdefault(k, []).extend(v)
+        for f in xmls:
+            for k, v in read_cvat_xml(f).items():
+                if k not in merged:
+                    merged[k] = v
+        print(f"[info] 合并了 {len(zips)} 个 zip + {len(xmls)} 个 xml "
+              f"-> {len(merged)} 张图", flush=True)
+        return merged
+
     if path.suffix.lower() == ".zip":
         with zipfile.ZipFile(path) as z:
             names = [n for n in z.namelist() if n.endswith("annotations.xml")]
@@ -135,7 +173,6 @@ def read_cvat_xml(path: Path):
         root = ET.parse(path).getroot()
 
     images = root.findall("image")
-    # frame 号 -> 图片名（CVAT 的 <image id> 就是 frame 号）
     frame_to_name = {}
     for idx, img in enumerate(images):
         name = Path(img.get("name") or "").name
@@ -439,10 +476,12 @@ def _pack_readme(plan: dict, layout: str) -> str:
         + plan["formula"] + "\n\n"
         "画面布局\n"
         "--------\n"
-        + ("左：RGB（已仿射到 DVS 网格 1280x720） | 右：DVS 事件面板 1280x720，\n"
+        + ("左：DVS 事件面板 1280x720 | 右：RGB（已仿射到 DVS 网格）1280x720，\n"
            "     并排合成 2560x720 的同一张画布，两幅画面像素尺寸完全一致。\n"
-           "     在左侧或右侧画标注都可以：右侧画的会在 convert 时自动平移 -1280\n"
-           "     归回 DVS 网格坐标。\n"
+           "     **标注只在左侧 DVS 上画**：DVS 才是算法掩膜所在的坐标系，\n"
+           "     右侧 RGB 仅用于对照确认目标类别（RGB 视场比 DVS 小，\n"
+           "     右侧出现黑边的区域一律以左侧 DVS 为准）。\n"
+           "     若在右侧画，convert 时会自动平移 -1280 归回 DVS 网格。\n"
            if layout == "side-by-side" else
            "左：RGB 主图画布 | 右：CVAT contextual image（related_images）面板。\n")
         + "\n"
@@ -463,16 +502,18 @@ def _pack_readme(plan: dict, layout: str) -> str:
         "   annotations/rgb/<seq>.json（RGB 原生坐标）两份全量真值。\n\n"
         "说明：CVAT 若只导出关键帧（未展开插值帧），convert 会自动做一层线性\n"
         "兜底插值，保证每张图都有标注。\n"
-        % (plan["n_pack"], plan["n_windows"])
+        % (plan.get("n_frames_actual") or plan["n_pack"], plan["n_windows"])
     )
 
 
 def normalize_shapes_x(shapes, dvs_width: int = DVS_W,
                        canvas_width: int = 2 * DVS_W):
-    """并排画布（左 RGB / 右 DVS）导出坐标 -> DVS 网格坐标。
+    """并排画布（左 DVS / 右 RGB）导出坐标 -> DVS 网格坐标。
+
+    **纯位置语义**：只看框落在画布的哪一半，与哪一半是 DVS、哪一半是 RGB 无关。
 
     * 形状完全落在右半边（x ≥ dvs_width）：整体平移 -dvs_width，
-      因为右侧画面就是同一张 DVS 网格图。
+      因为右半幅与左半幅是同一张 DVS 网格图（RGB 已仿射到 DVS 网格）。
     * 形状跨越中线：跳过并警告（左右各画了一半，不是有效标注）。
     * 形状在左半边：原样保留（本来就是 DVS 网格坐标）。
     """
@@ -566,14 +607,20 @@ def pack_ds(dataset: Path, out: Path, seqs, per_seq=None, *,
             min_frames: int = DEFAULT_MIN_FRAMES,
             layout: str = "side-by-side",
             auto_frames: bool = True,
-            task_name: str = None):
+            task_name: str = None,
+            group_size: int = DEFAULT_GROUP_SIZE):
     """把数据集里的 DS 序列合成 CVAT 任务（images 任务）。
 
     **任务名 / zip 名 = 原序列（视频）文件名**：WebUI 按单序列打包时显式传
     `task_name=seq`；命令行未指定时退化为数据集目录名（保持旧行为）。
 
     * 打包帧数由 `compute_pack_plan()` 按完整视频真实帧数自动算（默认全量）。
-    * 每个素材帧 = 左右并排等大的画布（左 RGB / 右 DVS，各 1280x720）。
+    * **按连续时间切成若干段**（`group_size`，默认 100 帧/段），每段一个
+      CVAT 任务。CVAT 的 chunk_size 按单帧面积自动算（2560x720 -> 40 帧/块），
+      浏览器会累积已加载 chunk，内存随任务总帧数增长，所以长序列必须分段。
+      分段**不丢数据**：所有 RGB 画面仍被打包（分到不同段），window_group
+      扩散后仍覆盖全部事件窗，全量真值不打折。
+    * 每个素材帧 = 左右并排等大的画布（**左 DVS / 右 RGB**，各 1280x720）。
     * 图片名带全局序号前缀，保证 CVAT 的帧序 = 时间序（Track 插值的前提）。
     * mapping.csv 里带 `window_group`：该 RGB 帧对应的**全部事件窗**，
       convert 靠它把标注扩散成全量真值。
@@ -591,16 +638,14 @@ def pack_ds(dataset: Path, out: Path, seqs, per_seq=None, *,
     plan["layout"] = layout
     plan["auto_frames"] = bool(auto_frames)
     plan["manual_per_seq"] = None if auto_frames else int(per_seq or 0)
+    plan["group_size"] = int(group_size or 0)
 
     # 任务名 = 原序列（视频）文件名，保证 CVAT 里一个任务对应一段原始视频
-    task_name = (task_name or "").strip() or dataset.name or "DS"
-    work = out / task_name
-    if work.exists():
-        shutil.rmtree(work)
-    (work / "images").mkdir(parents=True)
+    base_name = (task_name or "").strip() or dataset.name or "DS"
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
 
-    rows = []
-    gidx = 0
+    results = []
     for seq in seqs:
         man_path = dataset / "manifests" / f"{seq}.json"
         extr = dataset / "calibration" / seq / "extrinsics_dvs_rgb.yaml"
@@ -626,76 +671,119 @@ def pack_ds(dataset: Path, out: Path, seqs, per_seq=None, *,
                   else int(per_seq or 0))
         pick = uniform_pick(len(cand), n_want)
 
-        for i in pick:
-            fr = cand[i]
-            wid = int(fr["id"])
-            t_rgb = int(fr["rgb_time_us"])
-            img = imread_unicode(dataset / "rgb_frames" / seq / f"{wid:06d}_rgb.jpg")
-            if img is None:
-                continue
-            # dst(dvs_x,dvs_y) = rgb(M · [dvs_x, dvs_y, 1])。
-            # warpAffine 默认会把矩阵取逆，所以要显式加 WARP_INVERSE_MAP。
-            comp = cv2.warpAffine(img, M, (DVS_W, DVS_H),
-                                  flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-                                  borderMode=cv2.BORDER_CONSTANT,
-                                  borderValue=(0, 0, 0))
-            comp = _ensure_size(comp)
-            panel = event_panel_at(dataset, seq, t_rgb, win_us // 2, win_us,
-                                   win_index)
-            panel = _ensure_size(panel)
-            # panel 为 None 时 _ensure_size 会造一张深灰底，左右依然等大
+        # 按连续时间分段：每段 group_size 帧，段内保持时间序
+        gs = int(group_size or 0)
+        if gs > 0 and len(pick) > gs:
+            segs = [pick[i:i + gs] for i in range(0, len(pick), gs)]
+        else:
+            segs = [pick]
 
-            if layout == "side-by-side":
-                canvas = np.hstack([comp, panel])
-                cv2.line(canvas, (DVS_W, 0), (DVS_W, DVS_H - 1),
-                         (255, 255, 255), 1)
-                main_img, canvas_w = canvas, 2 * DVS_W
+        # 一个序列 = 一个任务家族。序列只有一个时用原序列名（与旧行为一致）；
+        # 多个序列时按序列名分开（一个 CVAT 任务本来就只该是一条有序序列）。
+        multi_seq = len(seqs) > 1
+        gidx = 0          # 跨段连续的全局帧号：保证 convert 的时间序不乱
+        for si, seg in enumerate(segs, 1):
+            if multi_seq:
+                task_name_i = seq if len(segs) == 1 else f"{seq}_p{si:02d}"
             else:
-                main_img, canvas_w = comp, DVS_W
+                task_name_i = base_name if len(segs) == 1 else f"{base_name}_p{si:02d}"
+            work = out / task_name_i
+            if work.exists():
+                shutil.rmtree(work)
+            (work / "images").mkdir(parents=True)
 
-            ri = int(fr["rgb_frame_index"])
-            name = f"{gidx:06d}__{seq}__{ri:06d}.jpg"
-            imwrite_unicode(work / "images" / name, main_img,
-                            [cv2.IMWRITE_JPEG_QUALITY, 92])
+            rows = []
+            for i in seg:
+                fr = cand[i]
+                wid = int(fr["id"])
+                t_rgb = int(fr["rgb_time_us"])
+                img = imread_unicode(dataset / "rgb_frames" / seq / f"{wid:06d}_rgb.jpg")
+                if img is None:
+                    continue
+                # dst(dvs_x,dvs_y) = rgb(M · [dvs_x, dvs_y, 1])。
+                # warpAffine 默认会把矩阵取逆，所以要显式加 WARP_INVERSE_MAP。
+                comp = cv2.warpAffine(img, M, (DVS_W, DVS_H),
+                                      flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                                      borderMode=cv2.BORDER_CONSTANT,
+                                      borderValue=(0, 0, 0))
+                comp = _ensure_size(comp)
+                panel = event_panel_at(dataset, seq, t_rgb, win_us // 2, win_us,
+                                       win_index)
+                panel = _ensure_size(panel)
+                # panel 为 None 时 _ensure_size 会造一张深灰底，左右依然等大
 
-            if layout == "related":
-                stem = name[:-len(".jpg")]
-                d = work / "images" / "related_images" / f"{stem}_jpg"
-                d.mkdir(parents=True, exist_ok=True)
-                imwrite_unicode(d / f"{stem}_dvs.png", panel)
+                if layout == "side-by-side":
+                    # **左 DVS / 右 RGB**：标注只在左侧 DVS 画（算法掩膜坐标系），
+                    # 右侧 RGB 仅作对照。坐标归一是纯位置语义，左右互换不影响。
+                    canvas = np.hstack([panel, comp])
+                    cv2.line(canvas, (DVS_W, 0), (DVS_W, DVS_H - 1),
+                             (255, 255, 255), 1)
+                    main_img, canvas_w = canvas, 2 * DVS_W
+                else:
+                    main_img, canvas_w = comp, DVS_W
 
-            home = min(frames, key=lambda f: abs(
-                int(f["window_start_us"]) + win_us // 2 - t_rgb))
-            rows.append([name, seq, ri, t_rgb, wid, int(home["id"]),
-                         f"{seq}_{int(home['id']):06d}", gidx, layout,
-                         DVS_W, canvas_w, "|".join(rgb_group[ri]),
-                         len(cand), n_want])
-            gidx += 1
-            if len(rows) % 100 == 0:
-                print(f"[pack] 已生成 {len(rows)} 帧…", flush=True)
+                ri = int(fr["rgb_frame_index"])
+                name = f"{gidx:06d}__{seq}__{ri:06d}.jpg"
+                imwrite_unicode(work / "images" / name, main_img,
+                                [cv2.IMWRITE_JPEG_QUALITY, 92])
 
-    with open(work / "mapping.csv", "w", newline="", encoding="utf8") as f:
-        w = csv.writer(f)
-        w.writerow(["image_name", "seq", "rgb_frame_index", "rgb_time_us",
-                    "window_id", "home_window_id", "frame_id", "global_frame",
-                    "layout", "dvs_width", "canvas_width", "window_group",
-                    "n_unique_rgb", "n_pack_seq"])
-        w.writerows(rows)
+                if layout == "related":
+                    stem = name[:-len(".jpg")]
+                    d = work / "images" / "related_images" / f"{stem}_jpg"
+                    d.mkdir(parents=True, exist_ok=True)
+                    imwrite_unicode(d / f"{stem}_dvs.png", panel)
 
-    plan["n_frames_actual"] = len(rows)
-    (work / "plan.json").write_text(
-        json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf8")
-    (work / "README.txt").write_text(_pack_readme(plan, layout), encoding="utf8")
+                home = min(frames, key=lambda f: abs(
+                    int(f["window_start_us"]) + win_us // 2 - t_rgb))
+                rows.append([name, seq, ri, t_rgb, wid, int(home["id"]),
+                             f"{seq}_{int(home['id']):06d}", gidx, layout,
+                             DVS_W, canvas_w, "|".join(rgb_group[ri]),
+                             len(cand), n_want])
+                gidx += 1
+                if len(rows) % 100 == 0:
+                    print(f"[pack] {task_name_i}: 已生成 {len(rows)} 帧…", flush=True)
+
+            with open(work / "mapping.csv", "w", newline="", encoding="utf8") as f:
+                w = csv.writer(f)
+                w.writerow(["image_name", "seq", "rgb_frame_index", "rgb_time_us",
+                            "window_id", "home_window_id", "frame_id", "global_frame",
+                            "layout", "dvs_width", "canvas_width", "window_group",
+                            "n_unique_rgb", "n_pack_seq", "task_name"])
+                for r in rows:
+                    w.writerow(list(r) + [task_name_i])
+
+            plan_i = dict(plan)
+            plan_i["task_name"] = task_name_i
+            plan_i["seq"] = seq
+            plan_i["segment_index"] = si
+            plan_i["n_segments"] = len(segs)
+            plan_i["n_frames_actual"] = len(rows)
+            (work / "plan.json").write_text(
+                json.dumps(plan_i, ensure_ascii=False, indent=2), encoding="utf8")
+            (work / "README.txt").write_text(_pack_readme(plan_i, layout),
+                                             encoding="utf8")
+
+            zip_path = out / f"{task_name_i}.zip"
+            zip_dir(work, zip_path)
+            print(f"[ok] {task_name_i}: 段 {si}/{len(segs)} · {len(rows)} 帧 "
+                  f"({layout}) -> {zip_path}", flush=True)
+            results.append({"task_name": task_name_i, "n_frames": len(rows),
+                            "segment_index": si, "n_segments": len(segs),
+                            "zip": str(zip_path), "plan": plan_i})
+
+    if not results:
+        raise SystemExit(f"{dataset} 里没有可打包的序列")
+    plan["n_frames_actual"] = sum(r["n_frames"] for r in results)
+    plan["tasks"] = [{"task_name": r["task_name"], "n_frames": r["n_frames"],
+                      "segment_index": r["segment_index"],
+                      "n_segments": r["n_segments"], "zip": r["zip"]}
+                     for r in results]
     (out / "plan.json").write_text(
         json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf8")
-
-    zip_path = out / f"{task_name}.zip"
-    zip_dir(work, zip_path)
-    print(f"[ok] {task_name}: 完整视频 {plan['n_video_frames']} 帧 / "
-          f"事件窗 {plan['n_windows']} / 去重画面 {plan['n_unique_rgb']} "
-          f"-> 打包 {len(rows)} 帧 ({layout}) -> {zip_path}", flush=True)
     print(plan["formula"], flush=True)
-    return [{"task_name": task_name, "n_frames": len(rows), "plan": plan}]
+    print(f"[ok] 共 {len(results)} 个 CVAT 任务 / {plan['n_frames_actual']} 帧 "
+          f"-> {out}", flush=True)
+    return results
 
 
 # ---------------------------------------------------------------- pack: FRED
@@ -791,17 +879,25 @@ def _to_rgb(shape: dict, M: np.ndarray) -> dict:
 
 
 def _seq_doc(dataset: Path, seq: str, per_frame: dict,
-             overwrite_all: bool = False) -> dict:
+             overwrite_all: bool = False,
+             scope: Optional[set] = None) -> dict:
     """序列的标注文档：帧清单优先用数据集自己的 annotations/<seq>.json。
 
     overwrite_all=True（全量真值模式）时**显式覆盖每一帧**（包括空标注），
     避免重复 convert 时旧标注残留；False 保持旧行为（只在有新标注时覆盖）。
+
+    **scope**（可选）：本次 convert 真正覆盖到的 frame_id 集合。分段打包后
+    一个序列有多个 CVAT 任务，可能只导出了其中几段 —— 此时段外的帧不属于
+    本次结果，必须保留上一次 convert 写入的标注，不能被清空。
     """
     p = dataset / "annotations" / f"{seq}.json"
     if p.exists():
         doc = json.loads(p.read_text(encoding="utf8"))
         for fr in doc["frames"]:
-            ss = per_frame.get(fr["frame_id"])
+            fid = fr["frame_id"]
+            if scope is not None and fid not in scope:
+                continue          # 不在本次范围内：保留既有标注
+            ss = per_frame.get(fid)
             if overwrite_all:
                 fr["annotations"] = list(ss or [])
             elif ss:
@@ -848,11 +944,24 @@ def convert(dataset: Path, tasks: Path, export: Path, out: Path,
     ordered = sorted((n for n in frames if n in maps),
                      key=lambda n: (int(maps[n].get("global_frame") or 0), n))
     if interpolate and ordered:
-        frames, n_filled = interpolate_frame_shapes(ordered, frames)
-        if n_filled:
-            print(f"[ok] 关键帧兜底插值补全 {n_filled} 帧", flush=True)
+        # **按任务（= 段）分组插值**：分段打包后每段是独立的 CVAT 任务，
+        # 跨段插值会把上一段的形状拖到下一段，产生不存在的标注。
+        by_task = {}
+        for n in ordered:
+            by_task.setdefault(maps[n].get("task_name") or "_", []).append(n)
+        filled_total = 0
+        for _tk, names in by_task.items():
+            # 注意：interpolate_frame_shapes 只返回本组的帧，**不能**用它整体
+            # 替换 frames，否则其它段的帧会被丢掉。逐组回填即可。
+            sub, n_filled = interpolate_frame_shapes(names, frames)
+            for _k, _v in sub.items():
+                frames[_k] = _v
+            filled_total += n_filled
+        if filled_total:
+            print(f"[ok] 关键帧兜底插值补全 {filled_total} 帧", flush=True)
 
     grouped = {}    # seq -> {frame_id: [shapes]}   （DS 用，DVS 网格坐标）
+    scope = {}      # seq -> set(frame_id)          本次 convert 覆盖到的帧
     t_by_frame = {}  # frame_id -> RGB 曝光时刻（µs，序列内）
     fred_rows = []  # (time_us, bbox, label)        （FRED 用）
     for name, shapes in frames.items():
@@ -875,6 +984,7 @@ def convert(dataset: Path, tasks: Path, export: Path, out: Path,
             for tf in targets:
                 bucket = grouped.setdefault(seq, {}).setdefault(tf, [])
                 bucket.extend(shapes)
+                scope.setdefault(seq, set()).add(tf)
                 if row.get("rgb_time_us"):
                     t_by_frame[tf] = int(row["rgb_time_us"])
 
@@ -886,7 +996,8 @@ def convert(dataset: Path, tasks: Path, export: Path, out: Path,
     coverage = {}
     for seq, per_frame in grouped.items():
         # DVS 网格坐标：回填数据集自己的 annotations/<seq>.json
-        doc = _seq_doc(dataset, seq, per_frame, overwrite_all=full_gt)
+        doc = _seq_doc(dataset, seq, per_frame, overwrite_all=full_gt,
+                       scope=scope.get(seq))
         docs_dvs[seq] = doc
         n_lab = sum(1 for f in doc["frames"] if f.get("annotations"))
         coverage[seq] = {"labeled": n_lab, "total": len(doc["frames"])}
@@ -1072,6 +1183,7 @@ def selftest():
 
     selftest_track()
     selftest_pack_name()
+    selftest_segment()
     print("selftest OK")
 
 
@@ -1111,6 +1223,77 @@ def selftest_pack_name():
         assert (out / seq / "mapping.csv").is_file()
 
 
+def selftest_segment():
+    """分段打包自检：切成 N 段后，**全部事件窗仍被覆盖**（全量真值不打折）。
+
+    这是分段方案的核心保证：分段不丢数据，只是把画面分到不同 CVAT 任务，
+    window_group 扩散后仍覆盖每个事件窗。
+    """
+    import tempfile
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        seq = "SEQ_G"
+        ds = td / "ds_seg"
+        for d in (f"rgb_frames/{seq}", "manifests", f"calibration/{seq}"):
+            (ds / d).mkdir(parents=True, exist_ok=True)
+        (ds / "calibration" / seq / "extrinsics_dvs_rgb.yaml").write_text(
+            "dvs_to_rgb:\n  matrix:\n    - [1, 0, 0]\n    - [0, 1, 0]\n"
+            "dvs_image_size: [1280, 720]\nrgb_image_size: [1280, 720]\n",
+            encoding="utf8")
+        # 10 个事件窗，每个复用 1 个 RGB 帧 -> 10 个不同 RGB 画面
+        frames = [{"id": i, "window_start_us": i * 33000,
+                   "rgb_frame_index": i, "rgb_time_us": i * 33000}
+                  for i in range(10)]
+        (ds / "manifests" / f"{seq}.json").write_text(json.dumps({
+            "window_us": 33000, "fps": 30.0, "n_video_frames": 10,
+            "video_duration_us": 330000, "n_valid_windows": 10,
+            "frames": frames,
+        }), encoding="utf8")
+        # 造 10 张假的 RGB 图
+        for i in range(10):
+            (ds / "rgb_frames" / seq / f"{i:06d}_rgb.jpg").write_bytes(b"x")
+
+        out = td / "tasks"
+        out.mkdir()
+        mod = sys.modules[__name__]
+        img = np.zeros((DVS_H, DVS_W, 3), np.uint8)
+        with mock.patch.object(mod, "imread_unicode", return_value=img), \
+             mock.patch.object(mod, "event_panel_at", return_value=img), \
+             mock.patch.object(mod, "imwrite_unicode", return_value=None), \
+             mock.patch("cv2.warpAffine", lambda src, M, size, **kw: src,
+                        create=True), \
+             mock.patch("cv2.line", lambda *a, **kw: None, create=True):
+            tasks = pack_ds(ds, out, [seq], task_name=seq, group_size=4)
+
+        # 10 帧 / 每段 4 帧 -> 3 段（4 + 4 + 2）
+        assert len(tasks) == 3, [t["task_name"] for t in tasks]
+        assert [t["n_frames"] for t in tasks] == [4, 4, 2], tasks
+        assert tasks[0]["task_name"] == f"{seq}_p01", tasks
+        assert tasks[2]["task_name"] == f"{seq}_p03", tasks
+        for t in tasks:
+            assert (out / f"{t['task_name']}.zip").is_file(), list(out.iterdir())
+
+        # **所有 window_group 合起来必须覆盖全部 10 个事件窗**
+        covered = set()
+        for t in tasks:
+            mp = out / t["task_name"] / "mapping.csv"
+            assert mp.is_file(), mp
+            with open(mp, encoding="utf8") as f:
+                for row in csv.DictReader(f):
+                    covered.update(x for x in row["window_group"].split("|") if x)
+                    assert row["task_name"] == t["task_name"], row
+        assert len(covered) == 10, sorted(covered)
+
+        # 全局帧号跨段连续（convert 的插值依赖时间序）
+        gids = []
+        for t in tasks:
+            with open(out / t["task_name"] / "mapping.csv", encoding="utf8") as f:
+                gids += [int(r["global_frame"])
+                         for r in csv.DictReader(f)]
+        assert gids == list(range(10)), gids
+
+
 def selftest_track():
     """新增能力自检：Track 解析 / 并排坐标归一 / 全量真值扩散 / 兜底插值。"""
     import tempfile
@@ -1140,7 +1323,8 @@ def selftest_track():
                         "SEQ_T_000002", 1, "side-by-side", 1280, 2560,
                         "SEQ_T_000002|SEQ_T_000003", 2, 2])
 
-        # 第 0 帧画在左半边，第 1 帧画在右半边（应自动平移 -1280）
+        # 第 0 帧画在左半边（DVS 区），第 1 帧画在右半边（RGB 区）
+        # 坐标归一是**纯位置语义**：右半边 -1280，左半边原样，与左右内容无关
         xml = """<?xml version="1.0" encoding="utf-8"?>
 <annotations><version>1.1</version><meta/>
  <image id="0" name="000000__SEQ_T__000000.jpg" width="2560" height="720"/>
@@ -1252,6 +1436,56 @@ def selftest_track():
         # 中间帧插值后仍应落在 DVS 网格内（不会跨中线）
         assert 0 <= dm["frames"][1]["annotations"][0]["bbox"][0] <= 1280, dm
 
+        # 回归：分段回填时**分组插值不能丢帧**。
+        # 曾犯的错：用 interpolate_frame_shapes 的返回值整体替换 frames，
+        # 而它只返回本组的帧 -> 其它段的帧被清空，全量真值出现空洞。
+        ds4 = td / "ds4"
+        (ds4 / "annotations").mkdir(parents=True)
+        (ds4 / "annotations" / "SEQ_S.json").write_text(json.dumps({
+            "sequence_id": "SEQ_S",
+            "frames": [{"frame_id": "SEQ_S_%06d" % i,
+                        "timestamp_us": i * 33000, "annotations": []}
+                       for i in range(4)],
+        }), encoding="utf8")
+        for task, gid0 in (("S1", 0), ("S2", 2)):
+            d = td / "tasks4" / task
+            d.mkdir(parents=True)
+            with open(d / "mapping.csv", "w", newline="", encoding="utf8") as f:
+                w = csv.writer(f)
+                w.writerow(["image_name", "seq", "rgb_frame_index", "rgb_time_us",
+                            "window_id", "home_window_id", "frame_id",
+                            "global_frame", "layout", "dvs_width", "canvas_width",
+                            "window_group", "n_unique_rgb", "n_pack_seq",
+                            "task_name"])
+                for k in range(2):
+                    gid = gid0 + k
+                    w.writerow(["%06d__SEQ_S__%06d.jpg" % (gid, gid), "SEQ_S",
+                                gid, gid * 33000, gid, gid,
+                                "SEQ_S_%06d" % gid, gid, "side-by-side", 1280,
+                                2560, "SEQ_S_%06d" % gid, 4, 2, task])
+        # 两段各标一帧：段 1 的第 0 帧、段 2 的第 1 帧（global_frame=3）
+        xml4 = """<?xml version="1.0" encoding="utf-8"?>
+<annotations><version>1.1</version><meta/>
+ <image id="0" name="000000__SEQ_S__000000.jpg" width="2560" height="720">
+  <box label="drone" outside="0" xtl="100" ytl="50" xbr="140" ybr="90" z_order="0"/>
+ </image>
+ <image id="1" name="000001__SEQ_S__000001.jpg" width="2560" height="720"/>
+ <image id="2" name="000002__SEQ_S__000002.jpg" width="2560" height="720"/>
+ <image id="3" name="000003__SEQ_S__000003.jpg" width="2560" height="720">
+  <box label="drone" outside="0" xtl="200" ytl="60" xbr="240" ybr="100" z_order="0"/>
+ </image>
+</annotations>"""
+        xp4 = td / "annotations4.xml"
+        xp4.write_text(xml4, encoding="utf8")
+        convert(ds4, td / "tasks4", xp4, td / "out4", full_gt=True,
+                interpolate=True)
+        d4 = json.loads((ds4 / "annotations" / "SEQ_S.json")
+                        .read_text(encoding="utf8"))
+        # 4 帧必须全有标注（段 1 的 2 帧 + 段 2 的 2 帧）
+        assert len(d4["frames"]) == 4, d4
+        assert all(fr.get("annotations") for fr in d4["frames"]), \
+            "分段分组插值回归失败：存在未标注帧（段间丢帧）"
+
 
 # ---------------------------------------------------------------- CLI
 def main():
@@ -1278,7 +1512,10 @@ def main():
                    help="自动帧数下限，默认 1")
     p.add_argument("--layout", choices=["side-by-side", "related"],
                    default="side-by-side",
-                   help="左 RGB / 右 DVS 并排等大（默认）或旧的 related_images 面板")
+                   help="左 DVS / 右 RGB 并排等大（默认）或旧的 related_images 面板")
+    p.add_argument("--group-size", type=int, default=DEFAULT_GROUP_SIZE,
+                   help="每段（= 一个 CVAT 任务）的帧数上限，默认 %d；"
+                        "0 表示不切段（整个序列一个任务）" % DEFAULT_GROUP_SIZE)
     p.add_argument("--fred-root", type=Path, default=Path("./FRED"))
     p.add_argument("--fred-seq", default="110", help="FRED 段号；空字符串则跳过")
     p.add_argument("--fred-frames", type=int, default=400)
@@ -1289,7 +1526,8 @@ def main():
     c.add_argument("--dataset", type=Path, default=Path("../fgbg_dataset"))
     c.add_argument("--tasks", type=Path, default=Path("../cvat_tasks"))
     c.add_argument("--export", type=Path, required=True,
-                   help="CVAT 导出的 zip 或 annotations.xml")
+                   help="CVAT 导出的 zip / annotations.xml，或装着多个导出的目录"
+                        "（分段打包时把各段的 zip 放同一目录，一次 convert 完）")
     c.add_argument("--out", type=Path, default=None,
                    help="汇总标注的输出目录（默认 <dataset>/annotations）")
     c.add_argument("--no-full-gt", action="store_true",
@@ -1306,7 +1544,7 @@ def main():
                         ratio=a.frame_ratio, max_frames=a.max_frames,
                         min_frames=a.min_frames, layout=a.layout,
                         auto_frames=not a.no_auto_frames,
-                        task_name=a.task_name)
+                        task_name=a.task_name, group_size=a.group_size)
         if a.fred_seq:
             tasks += pack_fred(a.fred_root, a.out, a.fred_seq, a.fred_frames,
                                a.fred_runs)

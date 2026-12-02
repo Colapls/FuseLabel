@@ -50,6 +50,7 @@ sys.path.insert(0, PIPELINE_DIR)
 
 from rawio import png_bytes                      # noqa: E402
 from verify_dataset import read_png_gray16       # noqa: E402
+from cvat_sync import DEFAULT_GROUP_SIZE         # noqa: E402
 
 STATIC = os.path.join(HERE, "static")
 WORKSPACE = os.path.join(HERE, "workspace.json")
@@ -175,7 +176,7 @@ PROGRESS_RE = re.compile(r"^\[(?:窗\s*)?(\d+)/(\d+)\]\s+(\S+)")
 
 
 def start_pack_job(cfg: Dict) -> Dict:
-    """把抽好的数据集打包成 CVAT 任务素材（左 RGB / 右 DVS 并排等大）。
+    """把抽好的数据集打包成 CVAT 任务素材（左 DVS / 右 RGB 并排等大）。
 
     CVAT 本身**不吃 mp4 + raw 混合上传**（一个任务只能有一种媒体类型），
     所以这一段是必须的：mp4+raw → 数据集 → CVAT zip。
@@ -200,6 +201,9 @@ def start_pack_job(cfg: Dict) -> Dict:
     ratio = float(cfg.get("frame_ratio") or 1.0)
     max_frames = int(cfg.get("max_frames") or 2000)
     min_frames = int(cfg.get("min_frames") or 1)
+    # 每段（= 一个 CVAT 任务）的帧数上限。浏览器内存随任务总帧数增长，
+    # 所以长序列按连续时间切成若干段；分段不丢数据（全量真值仍覆盖全部事件窗）。
+    group_size = int(cfg.get("group_size") or DEFAULT_GROUP_SIZE)
     layout = (cfg.get("layout") or "side-by-side").strip()
 
     jid = new_job_id()
@@ -208,6 +212,7 @@ def start_pack_job(cfg: Dict) -> Dict:
            "--frame-ratio", str(ratio),
            "--max-frames", str(max_frames),
            "--min-frames", str(min_frames),
+           "--group-size", str(group_size),
            "--layout", layout,
            "--fred-seq", ""]
     if seq:
@@ -215,9 +220,12 @@ def start_pack_job(cfg: Dict) -> Dict:
     if not auto:
         cmd += ["--no-auto-frames", "--per-seq", str(int(per_seq or 20))]
     task_name = seq or (os.path.basename(os.path.normpath(dataset)) or "DS")
+    # 分段打包会产出多个 zip（seq_p01 / seq_p02 ...）；这里先放主名，
+    # 打完包后由 _collect_zips 扫出全部产物。
     job = {"id": jid, "state": "running", "cmd": cmd, "out_dir": out_dir,
            "log": [], "progress": "", "returncode": None,
-           "started": time.time(), "zip": os.path.join(out_dir, f"{task_name}.zip")}
+           "started": time.time(), "zip": os.path.join(out_dir, f"{task_name}.zip"),
+           "zips": [], "task_name": task_name}
     with JOBS_LOCK:
         JOBS[jid] = job
 
@@ -250,6 +258,30 @@ def _pump(jid: str) -> None:
         job["state"] = "done" if proc.returncode == 0 else "failed"
         job["progress"] = ""
         job["ended"] = time.time()
+        job["zips"] = _collect_zips(job)
+
+
+def _collect_zips(job: dict) -> List[str]:
+    """列出这次打包实际产出的 zip（分段打包会有多个）。
+
+    按「主名.zip / 主名_pNN.zip」的自然顺序返回，便于前端逐个给下载链接。
+    """
+    out_dir = job.get("out_dir") or ""
+    base = job.get("task_name") or ""
+    if not out_dir or not base:
+        return []
+    found = []
+    try:
+        for name in os.listdir(out_dir):
+            if not name.endswith(".zip"):
+                continue
+            stem = name[:-4]
+            if stem == base or stem.startswith(base + "_p"):
+                found.append(os.path.join(out_dir, name))
+    except OSError:
+        return []
+    found.sort(key=lambda p: os.path.basename(p))
+    return found
 
 
 # --------------------------------------------------------------------------- #
@@ -755,6 +787,14 @@ class Handler(BaseHTTPRequestHandler):
                                          int(one("max", "2000")),
                                          int(one("min", "1")))
                 plan["layout"] = one("layout", "side-by-side")
+                gs = int(one("group", "0") or 0)
+                plan["group_size"] = gs
+                # 分段数：每个序列按连续时间切，每段最多 gs 帧
+                n_seg = 0
+                for v in (plan.get("per_seq") or {}).values():
+                    n = int(v.get("n_pack") or 0)
+                    n_seg += max(1, -(-n // gs)) if gs > 0 else 1
+                plan["n_segments"] = n_seg
                 return self._json(plan)
             if u.path == "/api/seq":
                 d, s = one("dir", ""), one("seq", "")
@@ -776,7 +816,14 @@ class Handler(BaseHTTPRequestHandler):
                 jid = one("id", "")
                 with JOBS_LOCK:
                     job = JOBS.get(jid) or {}
-                zp = job.get("zip") or ""
+                zips = job.get("zips") or []
+                name = one("name", "")
+                if name:
+                    # 指定了具体产物（分段打包时逐个下载）
+                    zp = next((z for z in zips
+                               if os.path.basename(z) == name), "")
+                else:
+                    zp = zips[0] if zips else (job.get("zip") or "")
                 if not zp or not os.path.isfile(zp):
                     return self._error("打包产物还没生成", 404)
                 with open(zp, "rb") as f:

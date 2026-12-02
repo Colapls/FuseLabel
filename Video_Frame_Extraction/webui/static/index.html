@@ -220,8 +220,8 @@
       <h2>CVAT 任务打包</h2>
       <p class="muted small" style="margin:0 0 8px">
         CVAT <b>不能</b>直接上传 mp4 + raw（一个任务只吃一种媒体类型）。
-        这一步把抽好的数据集做成 CVAT 任务素材：<b>左 RGB / 右 DVS 并排等大</b>（各 1280×720），
-        下载 zip 后传到 CVAT 建任务。
+        这一步把抽好的数据集做成 CVAT 任务素材：<b>左 DVS / 右 RGB 并排等大</b>（各 1280×720），
+        下载 zip 后传到 CVAT 建任务。<b>标注只在左侧 DVS 上画</b>，右侧 RGB 仅作对照。
       </p>
       <label for="packDs">要打包的数据集</label>
       <select id="packDs"></select>
@@ -230,6 +230,8 @@
       <div class="row" style="margin-top:8px">
         <div style="flex:0 0 120px"><label for="packPerSeq">每序列帧数</label>
           <input type="number" id="packPerSeq" value="20" min="1" step="1" disabled></div>
+        <div style="flex:0 0 130px"><label for="packGroup">每组帧数（每任务）</label>
+          <input type="number" id="packGroup" value="100" min="0" step="10"></div>
         <div style="flex:1"><label for="packOut">任务输出目录</label>
           <input type="text" id="packOut" class="mono"></div>
       </div>
@@ -537,17 +539,19 @@ async function refreshPackPlan() {
   const auto = $('packAuto').checked;
   const ratio = auto ? (+$('packRatio').value || 1) : 1;
   const max = +$('packMax').value || 2000;
+  const gs = +$('packGroup').value || 0;
   box.textContent = '正在按完整视频帧数计算…';
   try {
     const p = await api('/api/pack-plan?dir=' + encodeURIComponent(dir)
       + '&seq=' + encodeURIComponent(seq)
       + '&ratio=' + encodeURIComponent(ratio)
       + '&max=' + encodeURIComponent(max)
-      + '&min=1&layout=side-by-side');
+      + '&min=1&layout=side-by-side&group=' + encodeURIComponent(gs));
     CUR.packPlan = p;
     const per = Object.entries(p.per_seq || {})
       .map(([s, v]) => `    ${s}：ceil(${fmt(v.n_unique_rgb)} × ${p.ratio.toFixed(2)}) = ${fmt(v.n_pack)} 帧`)
       .join('\n');
+    const nSeg = p.n_segments || 1;
     box.textContent = [
       `完整视频   ${fmt(p.n_video_frames)} 帧  ·  ${p.duration_s.toFixed(3)} s  ·  ${p.fps.toFixed(4)} fps`,
       `事件窗     ${fmt(p.n_windows)} 个  ·  ${p.window_us/1000} ms/窗  ·  等效 ${(1e6/p.window_us).toFixed(2)} fps`,
@@ -557,8 +561,11 @@ async function refreshPackPlan() {
       `计算：clamp(ceil(${fmt(p.n_unique_rgb)} × ${p.ratio.toFixed(2)}), ${p.min_frames}, ${p.max_frames}) = ${fmt(p.n_pack)}`,
       ...(per ? ['逐序列：', per] : []),
       '',
-      `全量真值：打包全部画面 → CVAT Track 插值 → 回填全部 ${fmt(p.n_windows)} 个事件窗`,
-      '布局：左 RGB / 右 DVS 并排等大（各 1280×720）'
+      nSeg > 1
+        ? `分段：每组 ${fmt(gs)} 帧 → 切成 ${nSeg} 个 CVAT 任务（浏览器内存可控）`
+        : `分段：不分段（${fmt(p.n_pack)} 帧一个任务）`,
+      '全量真值：打包全部画面 → CVAT Track 插值 → 回填全部 ' + fmt(p.n_windows) + ' 个事件窗',
+      '布局：左 DVS / 右 RGB 并排等大（各 1280×720），只在左侧 DVS 上标注'
     ].join('\n');
     if (auto) $('packPerSeq').value = p.n_pack;
   } catch (e) {
@@ -573,6 +580,7 @@ $('packAuto').onchange = () => {
 };
 $('packRatio').onchange = refreshPackPlan;
 $('packMax').onchange = refreshPackPlan;
+$('packGroup').onchange = refreshPackPlan;
 
 // ---------------------------------------------------------------- 打包 CVAT 任务
 $('packBtn').onclick = async () => {
@@ -596,6 +604,7 @@ $('packBtn').onclick = async () => {
       frame_ratio: +$('packRatio').value || 1,
       max_frames: +$('packMax').value || 2000,
       min_frames: 1,
+      group_size: +$('packGroup').value || 0,
       layout: 'side-by-side'
     });
   } catch (e) { $('packErr').textContent = e.message; btn.disabled = false; setProgress('pack', ''); return; }
@@ -611,18 +620,35 @@ $('packBtn').onclick = async () => {
       clearInterval(poll); btn.disabled = false;
       $('packLog').textContent += `\n--- ${j.state} (exit ${j.returncode}) ---`;
       if (j.state === 'done') {
-        setProgress('pack', `打包完成 → <b>${zipName}</b>`, 100, false);
         const np = (CUR.packPlan && CUR.packPlan.n_pack) || '见 tasks.csv';
+        const zips = j.zips || [];
+        const nSeg = zips.length || 1;
+        setProgress('pack', `打包完成 → <b>${nSeg} 个 CVAT 任务</b>`, 100, false);
+        // 分段打包会产出多个 zip，逐个给下载链接
+        const links = zips.length
+          ? zips.map((z, i) => {
+              const bn = z.split(/[\\/]/).pop();
+              return `<a href="/api/download?id=${job.id}&name=${encodeURIComponent(bn)}" download ` +
+                `style="display:inline-block;padding:9px 14px;border-radius:8px;margin:0 8px 8px 0;` +
+                `background:var(--series-on);color:#fff;font-weight:600">下载 ${bn}</a>`;
+            }).join('')
+          : `<a href="/api/download?id=${job.id}" download ` +
+            `style="display:inline-block;padding:9px 14px;border-radius:8px;` +
+            `background:var(--series-on);color:#fff;font-weight:600">下载 ${zipName}</a>`;
         $('packDl').innerHTML =
-          `<a href="/api/download?id=${job.id}" download ` +
-          `style="display:inline-block;padding:9px 14px;border-radius:8px;` +
-          `background:var(--series-on);color:#fff;font-weight:600">下载 ${zipName}</a>` +
+          links +
           `<div class="muted small" style="margin-top:8px;line-height:1.7">` +
-          `CVAT 建「图片任务」上传 zip，帧数填 <b>${np}</b>；` +
+          (nSeg > 1
+            ? `共 <b>${nSeg}</b> 个任务（每组约 ${fmt(+($('packGroup').value || 0))} 帧），` +
+              `每个 zip 在 CVAT 里<b>各建一个图片任务</b>，帧数填该 zip 的帧数。` +
+              `分段是为了控制浏览器内存，数据不丢。`
+            : `CVAT 建「图片任务」上传 zip，帧数填 <b>${np}</b>；`) +
           `高级配置把 <b>Task mode</b> 设为 <b>Interpolation</b>（有序序列），` +
           `用 <b>Track</b> 模式标关键帧，CVAT 自动插值到全部帧。` +
-          `导出 <span class="mono">CVAT for images 1.1</span> 后运行 ` +
-          `<span class="mono">cvat_sync.py convert</span>，即得全部事件窗的全量真值。` +
+          `<b>只在左侧 DVS 上画框</b>，右侧 RGB 仅作对照。` +
+          `导出 <span class="mono">CVAT for images 1.1</span> 后，把各段导出的 zip ` +
+          `放同一目录运行 <span class="mono">cvat_sync.py convert --export &lt;目录&gt;</span>，` +
+          `即得全部事件窗的全量真值。` +
           `</div>`;
       } else {
         setProgress('pack', '❌ 失败，看下面的日志', 100, false);
