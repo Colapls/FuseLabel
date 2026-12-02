@@ -3,7 +3,7 @@
 """
 FuseLabel 拆帧可视化 —— 本地 Web 服务（纯标准库 + numpy，零新依赖）。
 
-    python webui/server.py --port 8010
+    python webui/server.py --port 8091
 
 设计原则：**不重写拆帧逻辑**。
   * 拆帧 = 子进程调用既有的 `dvs_rgb_pipeline.py extract`（同一份代码、同一份口径）；
@@ -932,7 +932,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     ap = argparse.ArgumentParser(description="FuseLabel 拆帧可视化服务")
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=8010)
+    ap.add_argument("--port", type=int, default=8091)
     args = ap.parse_args()
 
     cfg = load_config()

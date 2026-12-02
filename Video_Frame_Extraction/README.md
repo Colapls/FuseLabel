@@ -34,7 +34,7 @@ python dvs_rgb_pipeline.py extract --seq "./data/<序列目录>" --out ./fgbg_da
 python verify_dataset.py --dataset ./fgbg_dataset --deep
 
 # 4) 网页版：选序列 / 调参数 / 跑 / 看图看事件流
-python webui/server.py --port 8010     # 打开 http://127.0.0.1:8010/
+python webui/server.py --port 8091     # 打开 http://127.0.0.1:8091/
 
 # 5) 打包成 CVAT 任务（人工标注用），以及把标注回填成数据集真值
 python cvat_sync.py selftest

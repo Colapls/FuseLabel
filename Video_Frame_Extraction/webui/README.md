@@ -10,8 +10,8 @@
 
 ```bash
 cd Video_Frame_Extraction
-python webui/server.py --port 8010
-# 打开 http://127.0.0.1:8010/
+python webui/server.py --port 8091
+# 打开 http://127.0.0.1:8091/
 ```
 
 > 建议用独立虚拟环境：`python -m venv .venv`，再用 `.venv` 里的解释器启动

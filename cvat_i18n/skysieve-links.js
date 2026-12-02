@@ -2,7 +2,7 @@
  *
  * 位置：顶部导航栏里，「中 / EN」语言切换按钮的**左侧**，与语言切换同一行。
  * 没有顶栏的页面（登录页）退回右上角，仍贴在语言切换左侧。
- * 点开是本机的拆帧 / 打包网页端（Video_Frame_Extraction/webui，端口 8010），
+ * 点开是本机的拆帧 / 打包网页端（Video_Frame_Extraction/webui，端口 8091），
  * host 跟着当前页面走，所以本机 localhost 和局域网 IP 都能用。
  *
  * 锚点用 i18n-zh.js 挂的 #cvat-i18n-switch：
@@ -16,7 +16,7 @@
 (function () {
     'use strict';
 
-    var PORT = 8010;
+    var PORT = 8091;
     var LS_KEY = 'cvatI18nLang';
     var LINK_ID = 'skysieve-tools-link';
     var SW_ID = 'cvat-i18n-switch';

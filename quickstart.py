@@ -27,8 +27,8 @@ ENV = os.path.join(HERE, ".env")
 EXAMPLE = os.path.join(HERE, ".env.example")
 VENV = os.path.join(HERE, ".venv")
 TOOLS = os.path.join(HERE, "Video_Frame_Extraction")
-PORT = 8080
-WEBUI_PORT = 8010
+PORT = 8090
+WEBUI_PORT = 8091
 
 for _s in (sys.stdout, sys.stderr):
     try:

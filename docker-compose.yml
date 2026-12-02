@@ -267,8 +267,7 @@ services:
     container_name: traefik
     restart: always
     ports:
-      - 8080:8080
-      - 8090:8090
+      - 8090:8080
     environment:
       CVAT_HOST: ${CVAT_HOST:-localhost}
       DJANGO_LOG_VIEWER_HOST: grafana
@@ -295,7 +294,7 @@ services:
       TRAEFIK_PROVIDERS_FILE_DIRECTORY: /etc/traefik/rules
     # Uncomment to get Traefik dashboard
     #   TRAEFIK_API_DASHBOARD: "true"
-    #   TRAEFIK_ENTRYPOINTS_dashboard_ADDRESS: :8090
+    #   TRAEFIK_ENTRYPOINTS_dashboard_ADDRESS: :8092
     # labels:
     #   traefik.enable: "true"
     #   traefik.http.routers.dashboard.entrypoints: dashboard

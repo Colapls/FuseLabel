@@ -5,7 +5,7 @@
 做四件事：
   1. Docker Desktop 没跑就把它拉起来，等 daemon 就绪；
   2. `docker compose up -d`（18 个容器）；
-  3. 等 http://localhost:8080 有响应；
+  3. 等 http://localhost:8090 有响应；
   4. 打印**局域网地址**——别的电脑用这个地址就能连上来，各人上传**自己本地**
      的数据去标注（CVAT 的「本地存储」上传）。
 
@@ -35,7 +35,7 @@ for _s in (sys.stdout, sys.stderr):
     except (AttributeError, ValueError):
         pass
 
-PORT = 8080
+PORT = 8090
 DOCKER_DESKTOP = os.path.join(
     os.environ.get("LOCALAPPDATA", ""), "Programs", "DockerDesktop",
     "Docker Desktop.exe")
@@ -119,7 +119,7 @@ def lan_ips():
 
 
 def firewall_rule() -> None:
-    """放行入站 8080（**需要管理员权限**；只在 --firewall 时才做）。"""
+    """放行入站 8090（**需要管理员权限**；只在 --firewall 时才做）。"""
     if not sys.platform.startswith("win"):
         return
     cmd = ["netsh", "advfirewall", "firewall", "add", "rule",
@@ -134,8 +134,8 @@ def firewall_rule() -> None:
         else:
             say("[!] 没能加防火墙规则（需要**管理员权限**）："
                 "用管理员身份打开 cmd 再跑一次，或手动执行：\n"
-                "    netsh advfirewall firewall add rule name=\"CVAT 8080\" "
-                "dir=in action=allow protocol=TCP localport=8080")
+                "    netsh advfirewall firewall add rule name=\"CVAT 8090\" "
+                "dir=in action=allow protocol=TCP localport=8090")
     except (OSError, subprocess.SubprocessError):
         say("[!] 加防火墙规则失败（需要管理员权限）")
 
@@ -170,7 +170,7 @@ def main() -> int:
     ap.add_argument("--status", action="store_true", help="只看状态")
     ap.add_argument("--no-browser", action="store_true", help="不自动开浏览器")
     ap.add_argument("--firewall", action="store_true",
-                    help="顺手加一条入站 8080 的防火墙规则（需要管理员权限）")
+                    help="顺手加一条入站 8090 的防火墙规则（需要管理员权限）")
     args = ap.parse_args()
 
     if args.status:
@@ -226,8 +226,8 @@ def main() -> int:
     if not lan_ok:
         say("")
         say("    别的电脑连不上时的处理（管理员身份 cmd）：")
-        say('      netsh advfirewall firewall add rule name="CVAT 8080" dir=in '
-            'action=allow protocol=TCP localport=8080')
+        say('      netsh advfirewall firewall add rule name="CVAT 8090" dir=in '
+            'action=allow protocol=TCP localport=8090')
     say("")
 
     if not args.no_browser:

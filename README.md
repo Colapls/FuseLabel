@@ -51,7 +51,7 @@
 | Docker | 24+ 且带 **Compose v2** 插件 | `docker compose version` 有输出即可 |
 | 内存 / 磁盘 | ≥ 4 GB / ≥ 20 GB | 约 18 个容器，首次拉镜像 6~10 GB |
 | Python | 3.9+ | **仅拆帧工具需要**；只标注已有图片可完全不装 |
-| 浏览器 | Chrome / Edge 等现代浏览器 | 同事通过 `http://<服务器IP>:8080` 访问 |
+| 浏览器 | Chrome / Edge 等现代浏览器 | 同事通过 `http://<服务器IP>:8090` 访问 |
 
 ### 各平台安装
 
@@ -120,7 +120,7 @@ docker compose -f docker-compose.yml -f docker-compose.override.yml \
 
 ### 启用拆帧 / 打包工具（可选）
 
-只需标注已有图片或视频可以跳过本节，只装 8080 的标注平台即可。
+只需标注已有图片或视频可以跳过本节，只装 8090 的标注平台即可。
 
 一键启用（三平台通用，Windows 把第一行换成 `python quickstart.py --with-webui`）：
 
@@ -135,7 +135,7 @@ WebUI（按 `Ctrl+C` 结束，CVAT 不受影响）。手动启动时，**WebUI �
 ```bash
 python -m venv .venv
 .venv/bin/python -m pip install -r Video_Frame_Extraction/requirements.txt   # Windows: .venv\Scripts\python.exe
-.venv/bin/python Video_Frame_Extraction/webui/server.py --host 0.0.0.0 --port 8010
+.venv/bin/python Video_Frame_Extraction/webui/server.py --host 0.0.0.0 --port 8091
 ```
 
 Linux 服务器长期运行可配 systemd（路径换成实际目录）：
@@ -147,7 +147,7 @@ After=network.target
 
 [Service]
 WorkingDirectory=/opt/FuseLabel/Video_Frame_Extraction
-ExecStart=/opt/FuseLabel/.venv/bin/python /opt/FuseLabel/Video_Frame_Extraction/webui/server.py --host 0.0.0.0 --port 8010
+ExecStart=/opt/FuseLabel/.venv/bin/python /opt/FuseLabel/Video_Frame_Extraction/webui/server.py --host 0.0.0.0 --port 8091
 Restart=always
 Environment=PYTHONIOENCODING=utf-8
 
@@ -159,8 +159,8 @@ WantedBy=multi-user.target
 
 | 地址 | 是什么 |
 |---|---|
-| `http://localhost:8080`（局域网 `http://<服务器IP>:8080`） | 标注平台 |
-| `http://localhost:8010`（局域网 `http://<服务器IP>:8010`） | 拆帧 / 打包工具（仅启用后） |
+| `http://localhost:8090`（局域网 `http://<服务器IP>:8090`） | 标注平台 |
+| `http://localhost:8091`（局域网 `http://<服务器IP>:8091`） | 拆帧 / 打包工具（仅启用后） |
 
 看到**中英双语登录页**即部署成功。右上角「注册」只需用户名和密码；极简注册已覆盖
 日常使用，不需要 `createsuperuser`。确实需要管理后台时：
@@ -181,14 +181,14 @@ docker compose logs -f cvat_server    # 排错看日志
 
 ## 使用指南
 
-整条链路分两段：**拆帧 / 打包工具（:8010）把原始数据变成能标的数据**，**CVAT（:8080）
+整条链路分两段：**拆帧 / 打包工具（:8091）把原始数据变成能标的数据**，**CVAT（:8090）
 负责建任务、标注、导出**。
 
 ```mermaid
 flowchart LR
-    A["注册 / 登录<br/>CVAT :8080"] --> B["创建项目<br/>定义标签"]
+    A["注册 / 登录<br/>CVAT :8090"] --> B["创建项目<br/>定义标签"]
     B --> C["准备数据<br/>放入数据目录"]
-    C --> D["拆帧 / 打包工具<br/>:8010"]
+    C --> D["拆帧 / 打包工具<br/>:8091"]
     D --> E["扫描 → 选序列<br/>拆帧"]
     E --> F["打包 CVAT 任务<br/>得到 序列名.zip"]
     F --> G["创建任务<br/>上传 zip"]
@@ -204,7 +204,7 @@ flowchart LR
 
 ### 第一步：注册并登录
 
-1. 浏览器打开 `http://<服务器IP>:8080`，看到中英双语登录页即服务正常。
+1. 浏览器打开 `http://<服务器IP>:8090`，看到中英双语登录页即服务正常。
 2. 点右上角「注册」，只需填**用户名 + 密码**——没有邮箱验证，也不限制密码强度。
 3. 注册成功即自动登录。
 
@@ -258,8 +258,8 @@ flowchart LR
 两种方式：
 
 - **从 CVAT 进去**：标注平台顶栏「**拆帧 / 打包工具**」按钮（在中英切换左侧），
-  自动跳转到**同一台机器的 8010 端口**。
-- **直接访问**：`http://<服务器IP>:8010`
+  自动跳转到**同一台机器的 8091 端口**。
+- **直接访问**：`http://<服务器IP>:8091`
 
 > 前提是启动时带了 `--with-webui`（见「快速开始 → 启用拆帧 / 打包工具」）；
 > 没启动的话这个按钮会连不上。
@@ -485,7 +485,7 @@ FuseLabel/
 | 新增的 js 请求返回首页 HTML | 必须在 override 里加 bind mount 并 `--force-recreate cvat_ui` |
 | 打包报 `No module named 'yaml'` | WebUI 与 `cvat_sync.py` 必须用同一个解释器，装 `PyYAML` |
 | `No module named 'cv2'` / 「没有可用的视频解码器」 | 拆帧子进程用的是启服务那个 Python，给它装 `opencv-python-headless` |
-| 局域网连不上 | 放行 TCP 8080（8010）；Windows 用管理员执行 `netsh advfirewall firewall add rule name="FuseLabel 8080" dir=in action=allow protocol=TCP localport=8080` |
+| 局域网连不上 | 放行 TCP 8090（8091）；Windows 用管理员执行 `netsh advfirewall firewall add rule name="FuseLabel 8090" dir=in action=allow protocol=TCP localport=8090` |
 | 标注回填数量少于窗口数 | 形状需先归一到 DVS 网格再插值；`cvat_sync.py selftest` 可自检 |
 
 ---
