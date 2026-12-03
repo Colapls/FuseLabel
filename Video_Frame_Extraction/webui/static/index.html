@@ -565,6 +565,12 @@ async function refreshPackPlan() {
         ? `分段：每组 ${fmt(gs)} 帧 → 切成 ${nSeg} 个 CVAT 任务（浏览器内存可控）`
         : `分段：不分段（${fmt(p.n_pack)} 帧一个任务）`,
       '全量真值：打包全部画面 → CVAT Track 插值 → 回填全部 ' + fmt(p.n_windows) + ' 个事件窗',
+      (p.ratio < 1
+        ? `⚠️ 打包比例 ${p.ratio.toFixed(2)} < 1：抽样掉的画面其事件窗将无真值`
+        : (p.n_pack < p.n_unique_rgb
+          ? `⚠️ 帧数上限截断：只打包 ${fmt(p.n_pack)} / ${fmt(p.n_unique_rgb)} 个画面，`
+            + `其余画面的事件窗将无真值`
+          : `✓ 覆盖完整：${fmt(p.n_unique_rgb)} 个画面全覆盖 ${fmt(p.n_windows)} 个事件窗`)),
       '布局：左 DVS / 右 RGB 并排等大（各 1280×720），只在左侧 DVS 上标注'
     ].join('\n');
     if (auto) $('packPerSeq').value = p.n_pack;
