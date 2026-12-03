@@ -349,7 +349,24 @@ CVAT 一个任务只能吃一种媒体，`mp4 + raw` 混着传不了，所以这
 5. 需要跨帧跟随时切到 **Track（轨迹）** 模式：首帧画一次，后续帧拖动微调，
    中间帧由 CVAT 自动插值，不必逐帧画。
 6. 常用快捷键：`N` 切换绘制模式（连续标注依赖它）、`Ctrl+S` 保存、`D` / `A` 下一帧 / 上一帧。
-7. 标完点 **Save**。
+7. **自动保存已默认开启（每 60 秒一次）**，正常情况下不需要手动点 Save；
+   收工前仍建议按一次 `Ctrl+S` 确认落盘。
+
+> **自动保存的机制与调整**
+>
+> CVAT v2.83 内置了自动保存，但**默认关闭**、默认间隔 15 分钟
+> （`settings.workspace.autoSave=false`、`autoSaveInterval=900000`）。
+> 本项目通过 `cvat_i18n/auto-save.js` 在前端启动前改写 `localStorage.clientSettings`，
+> 使其默认变为 **开启 + 60 秒**。
+>
+> - 想改间隔：在浏览器控制台执行
+>   `localStorage.setItem('fuselabelAutoSaveInterval','30000')` 后刷新（单位毫秒）。
+> - 想彻底关掉：`localStorage.setItem('fuselabelAutoSave','0')` 后刷新。
+> - 也可以直接用 CVAT 原生的设置面板（勾选 Auto save / 改间隔），
+>   脚本会尊重你在面板里的选择，不会覆盖。
+>
+> 定时器本身无条件启动，只在回调里检查开关，所以开启后即生效。
+> 离开页面时 CVAT 仍会提示「有未保存的修改」，自动保存只是缩短了这个窗口期。
 
 > **为什么在 DVS 上标注、RGB 放右边对照**：
 > DVS 是事件流，原始数据就是它，算法掩膜也是落在 DVS 网格上的，所以在 DVS 上画框
@@ -422,7 +439,8 @@ FuseLabel/
 │   ├── auth-simple.js                # 极简登录 / 注册页覆盖
 │   ├── skysieve-links.js             # 顶栏「拆帧 / 打包工具」入口
 │   ├── auto-rectangle.js             # 默认矩形 2 points + 连续绘制
-│   ├── default.conf                  # cvat_ui 的 nginx conf（sub_filter 注入四个脚本）
+│   ├── auto-save.js                  # 自动保存（默认开启，间隔 60 秒）
+│   ├── default.conf                  # cvat_ui 的 nginx conf（sub_filter 注入五个脚本）
 │   └── check_dict.py / extract_candidates.py    # 词典维护工具
 ├── backend_overrides/                # ★ 后端认证覆盖
 │   ├── production.py                 # 清空 AUTH_PASSWORD_VALIDATORS
@@ -455,7 +473,7 @@ FuseLabel/
 |---|---|---|
 | `docker-compose.yml` | CVAT 官方 v2.83.0 | 编排文件（保留 Intel / CVAT.ai 版权头） |
 | `components/analytics/*` | CVAT 官方 v2.83.0 | compose 引用到的 vector / grafana 配置，已补齐，**否则容器起不来** |
-| `cvat_i18n/`、`backend_overrides/` | 本项目 | 中英双语、极简注册、工具入口、默认矩形等定制 |
+| `cvat_i18n/`、`backend_overrides/` | 本项目 | 中英双语、极简注册、工具入口、默认矩形、自动保存等定制 |
 | `Video_Frame_Extraction/` | 本项目 | 拆帧、CVAT 任务打包、标注回填、WebUI（**已完整包含**） |
 
 上游完整源码见 [cvat-ai/cvat](https://github.com/cvat-ai/cvat)（MIT）。刻意不搬运上游源码：

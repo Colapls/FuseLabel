@@ -17,6 +17,7 @@ services:
       - ./cvat_i18n/skysieve-links.js:/usr/share/nginx/html/skysieve-links.js:ro
       - ./cvat_i18n/auth-simple.js:/usr/share/nginx/html/auth-simple.js:ro
       - ./cvat_i18n/auto-rectangle.js:/usr/share/nginx/html/auto-rectangle.js:ro
+      - ./cvat_i18n/auto-save.js:/usr/share/nginx/html/auto-save.js:ro
       - ./cvat_i18n/default.conf:/etc/nginx/conf.d/default.conf:ro
   cvat_server:
     labels:
