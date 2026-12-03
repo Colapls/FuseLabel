@@ -115,6 +115,12 @@ docker compose -f docker-compose.yml -f docker-compose.override.yml \
                -f docker-compose.arm64.yml up -d
 ```
 
+> **必须带上 `-f docker-compose.arm64.yml`**。该文件里的 `CVAT_ANALYTICS: 0`
+> 让后端不再等待 ClickHouse，而 `deploy.replicas: 0` 让 Compose 完全不创建
+> clickhouse / vector 容器——官方镜像是 x86 的，在 ARM64 上会 SIGILL(132) 崩溃。
+> 若漏掉这个文件，`cvat_server` 会卡在 `wait-for-it: waiting for clickhouse:8123`
+> 永远起不来，前端表现为 **Bad Gateway（502）**。
+
 > 组合已在鲲鹏 920 / 麒麟 V10 + Docker 24.0.9 + CVAT v2.83 实测通过。
 > 普通 x86 / 4KB 页环境**不要**加 `--arm64`。
 
@@ -565,6 +571,8 @@ CVAT 任务，每个任务单独打开标注即可。已建好的任务无法改
 | 局域网连不上 | 放行 TCP 8090（8091）；Windows 用管理员执行 `netsh advfirewall firewall add rule name="FuseLabel 8090" dir=in action=allow protocol=TCP localport=8090` |
 | 标注回填数量少于窗口数 | 形状需先归一到 DVS 网格再插值；`cvat_sync.py selftest` 可自检 |
 | 回填后 `coverage` 的 labeled < total | 打包比例被改成 < 1，或帧数上限截断了画面；比例改回 1.0，长视频调大「帧数上限」 |
+| 页面报 **Bad Gateway（502）**，但容器都显示 Up | ARM64 环境漏合并 `docker-compose.arm64.yml`：`cvat_server` 卡在 `wait-for-it: waiting for clickhouse:8123`（官方 clickhouse 镜像是 x86 的，SIGILL 崩溃）。按「各平台安装 → 麒麟 V10」用三份 compose 重建 |
+| `cvat_clickhouse` / `cvat_vector` 反复重启 | 同上，ARM64 上本就不该起这两个容器；`docker-compose.arm64.yml` 已用 `deploy.replicas: 0` 停用 |
 | 打包只下了第一个 zip | 分段打包会产出多个 zip（`<序列名>_p01/_p02...`），面板会列出全部，逐个下载 |
 | 回填时某段的标注被清空 | `--export` 要传**装着各段 zip 的目录**；只传单段时该段之外的帧会保留旧标注 |
 

@@ -32,6 +32,13 @@ services:
     volumes: !override
       - cvat_cache_db:/data
   cvat_clickhouse:
+    # ARM64 上官方 clickhouse 镜像是 x86 的，起来就 SIGILL(132) 崩。
+    # 用 scale=0 让 compose 完全不创建它（仅 restart:"no" 仍会在 up -d 时拉起再崩）。
+    deploy:
+      replicas: 0
     restart: "no"
   cvat_vector:
+    # 同上：vector 依赖 clickhouse，一并停用。
+    deploy:
+      replicas: 0
     restart: "no"
