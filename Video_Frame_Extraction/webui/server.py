@@ -607,7 +607,11 @@ def scan_sequences(root: str) -> List[Dict]:
 
 
 def list_datasets(root: str) -> List[Dict]:
-    """列出输出根目录下的数据集目录（含 manifest.json 的）。"""
+    """列出输出根目录下的数据集目录（含 manifest.json 的）。
+
+    返回按「最近拆帧」倒序：manifest.created（秒级）为主键，目录 mtime 为次键。
+    前端默认选中第一条，即上一次拆帧产出或复用的数据集。
+    """
     if not root or not os.path.isdir(root):
         return []
     out = []
@@ -625,10 +629,12 @@ def list_datasets(root: str) -> List[Dict]:
                     "n_windows": sum(s.get("n_valid_windows", 0)
                                      for s in seqs.values()),
                     "created": m.get("created", ""),
+                    "mtime": os.path.getmtime(d),
                     "window_us": m.get("window_us"),
                 })
             except (OSError, ValueError):
                 pass
+    out.sort(key=lambda x: (x.get("created") or "", x.get("mtime") or 0), reverse=True)
     return out
 
 

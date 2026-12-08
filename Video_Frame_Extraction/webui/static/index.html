@@ -533,16 +533,23 @@ $('runBtn').onclick = async () => {
 };
 
 // ---------------------------------------------------------------- 数据集
+// /api/datasets 已按「最近拆帧」倒序返回，因此第一条 = 上一次拆帧产出的数据集，
+// 两个下拉框（含「要打包的数据集」）默认都选中它。
 async function loadDatasets() {
   const r = await api('/api/datasets?root=' + encodeURIComponent($('outRoot').value.trim()));
-  const opts = r.datasets.map(d =>
+  const ds = r.datasets || [];
+  const opts = ds.map(d =>
     `<option value="${d.path}">${d.name} · ${d.n_sequences} 序列 / ${fmt(d.n_windows)} 窗</option>`).join('')
     || '<option value="">（还没有数据集）</option>';
+  const latest = ds.length ? ds[0].path : '';
+  const prevDs = $('dsSel').value;
+  const prevPack = $('packDs').value;
   $('dsSel').innerHTML = opts;
-  const pack = $('packDs');
-  const keep = pack.value;
-  pack.innerHTML = opts;
-  pack.value = keep || ($('dsSel').value || '');
+  $('packDs').innerHTML = opts;
+  // 上次选中的数据集仍存在就保留，否则回落到最近一次拆帧的那条
+  const has = p => !!p && ds.some(d => d.path === p);
+  $('dsSel').value = has(prevDs) ? prevDs : latest;
+  $('packDs').value = has(prevPack) ? prevPack : ($('dsSel').value || latest);
   refreshPackPlan();
 }
 $('dsSel').onchange = () => openDataset($('dsSel').value);
@@ -687,6 +694,11 @@ $('packBtn').onclick = async () => {
 async function openDataset(dir) {
   if (!dir) return;
   CUR.dir = dir;
+  // 「要打包的数据集」跟随当前打开的数据集（拆帧完成、手动切换都会走到这里）
+  if ($('packDs').value !== dir
+      && [...$('packDs').options].some(o => o.value === dir)) {
+    $('packDs').value = dir;
+  }
   // 任务输出目录默认放在数据集旁边：<输出根>/cvat_tasks
   if (!$('packOut').value.trim()) {
     const parent = dir.replace(/[\\/][^\\/]+$/, '');
