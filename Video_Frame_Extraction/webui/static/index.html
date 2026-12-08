@@ -35,7 +35,7 @@
     border-bottom: 1px solid var(--border);
   }
   header .sub { color: var(--muted); font-size: 12.5px; }
-  main { display: grid; grid-template-columns: 380px 1fr; gap: 16px; padding: 16px 20px; align-items: start; }
+  main { display: grid; grid-template-columns: 404px 1fr; gap: 16px; padding: 16px 20px; align-items: start; }
   @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
   section { background: var(--surface-1); border: 1px solid var(--border);
             border-radius: var(--radius); padding: 14px; margin-bottom: 16px; }
@@ -59,14 +59,24 @@
   .small { font-size: 12px; }
   .mono { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; }
 
-  /* 序列列表（一次只选一条） */
-  .seqlist { max-height: 260px; overflow: auto; border: 1px solid var(--border);
+  /* 序列列表（一次只选一条）：每条两行 —— 上行原始数据文件名，下行时长/分辨率/预览/大小 */
+  .seqlist { max-height: 330px; overflow: auto; border: 1px solid var(--border);
              border-radius: 6px; background: var(--surface-2); }
-  .seqlist label { display: flex; align-items: center; gap: 8px; margin: 0; padding: 6px 9px;
+  .seqlist label { display: flex; align-items: flex-start; gap: 9px; margin: 0; padding: 8px 10px;
                    font-size: 12.5px; border-bottom: 1px solid rgba(255,255,255,.05); cursor: pointer; }
   .seqlist label:hover { background: rgba(255,255,255,.04); }
-  .seqlist input { flex: none; }
-  .seqlist .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .seqlist label:has(input:checked) { background: rgba(57,135,229,.14);
+                                      box-shadow: inset 3px 0 0 var(--series-on); }
+  .seqlist input { flex: none; margin-top: 3px; }
+  .seqlist .body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+  .seqlist .nm { display: block; color: var(--text-primary);
+                 overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .seqlist .meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+                   font-size: 11px; line-height: 1.6; color: var(--muted); }
+  .seqlist .meta .dur { color: var(--text-secondary); font-variant-numeric: tabular-nums;
+                        white-space: nowrap; }
+  .seqlist .meta .dot { color: var(--axis); }
+  .seqlist .meta .num { font-variant-numeric: tabular-nums; white-space: nowrap; }
   .badge { font-size: 11px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border);
            color: var(--muted); }
   .badge.bad { color: var(--critical); border-color: var(--critical); }
@@ -133,13 +143,10 @@
   .stat span { font-size: 11.5px; color: var(--muted); }
   .err { color: var(--critical); font-size: 12.5px; white-space: pre-wrap; }
 
-  /* 序列时长 + 预览按钮 */
-  .seqlist label { gap: 6px; }
-  .seqlist .dur { flex: none; font-size: 11px; color: var(--text-secondary);
-                  font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .seqlist .pv { flex: none; padding: 2px 7px; font-size: 11px; line-height: 1.35;
+  /* 序列时长 + 预览按钮（位于每条的第二行） */
+  .seqlist .pv { flex: none; padding: 1px 7px; font-size: 11px; line-height: 1.55;
                  border-radius: 5px; white-space: nowrap; }
-  .seqlist .pv:hover { background: var(--series-on); color: #fff; }
+  .seqlist .pv:hover { background: var(--series-on); color: #fff; border-color: transparent; }
 
   /* 视频预览弹窗 */
   .modal[hidden] { display: none; }
@@ -360,6 +367,8 @@ const fmtDur = s => {
   return `${s.toFixed(2)} s · ${String(m).padStart(2,'0')}:${r.toFixed(1).padStart(4,'0')}`;
 };
 const fmtDurShort = s => (s && isFinite(s)) ? `${s.toFixed(2)} s` : '—';
+const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g,
+  c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 let SEQ = [];           // 扫描到的序列
 let CUR = { dir: '', seq: '', manifest: null, seqManifest: null, frames: [], videoMap: {} };
@@ -429,15 +438,27 @@ async function scan() {
     $('seqList').innerHTML = '<p class="muted small" style="padding:9px">该目录下没找到 .raw</p>';
     return;
   }
-  $('seqList').innerHTML = SEQ.map((s, i) => `
-    <label>
+  // 每条两行：第一行 = 原始数据文件名；第二行 = 时长 / 分辨率 / 帧数 / 预览 / 文件大小
+  $('seqList').innerHTML = SEQ.map((s, i) => {
+    const v = s.video || {};
+    const meta = [
+      `<span class="dur" title="${v.duration_s ? '源视频时长 ' + fmtDur(v.duration_s) : '未探测到时长'}">`
+        + `${v.duration_s ? fmtDurShort(v.duration_s) : '时长未知'}</span>`,
+      v.width ? `<span class="dot">·</span><span class="num">${v.width}×${v.height}</span>` : '',
+      v.n_frames ? `<span class="dot">·</span><span class="num" title="视频总帧数 ${fmt(v.n_frames)} · ${(v.fps || 0).toFixed(2)} fps">`
+        + `${fmt(v.n_frames)} 帧</span>` : '',
+      s.mp4 ? `<button type="button" class="pv" data-pv="${i}" title="弹窗预览该序列的原始 mp4">预览</button>`
+            : '<span class="badge bad">缺 mp4</span>',
+      `<span class="badge" title="原始事件文件 .raw 大小">${(s.raw_bytes / 1048576).toFixed(1)} MB</span>`
+    ].filter(Boolean).join('');
+    return `<label>
       <input type="radio" name="seqPick" value="${i}">
-      <span class="nm mono" title="${s.raw}">${s.name}</span>
-      <span class="dur" title="源视频时长">${s.video ? fmtDur(s.video.duration_s) : '—'}</span>
-      ${s.mp4 ? `<button type="button" class="pv" data-pv="${i}" title="弹窗预览该序列的 mp4">预览</button>`
-              : '<span class="badge bad">缺 mp4</span>'}
-      <span class="badge">${(s.raw_bytes/1048576).toFixed(1)} MB</span>
-    </label>`).join('');
+      <span class="body">
+        <span class="nm mono" title="${esc(s.raw)}">${esc(s.name)}</span>
+        <span class="meta">${meta}</span>
+      </span>
+    </label>`;
+  }).join('');
   $('seqList').querySelectorAll('button[data-pv]').forEach(b => {
     b.onclick = (e) => {
       e.preventDefault(); e.stopPropagation();   // 别把 label 的勾选一起触发了
