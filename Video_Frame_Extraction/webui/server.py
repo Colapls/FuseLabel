@@ -50,7 +50,7 @@ sys.path.insert(0, PIPELINE_DIR)
 
 from rawio import png_bytes                      # noqa: E402
 from verify_dataset import read_png_gray16       # noqa: E402
-from cvat_sync import DEFAULT_GROUP_SIZE         # noqa: E402
+from cvat_sync import DEFAULT_GROUP_SIZE, DEFAULT_MIN_TAIL, segment_sizes  # noqa: E402
 from seq_layout import resolve_sequence          # noqa: E402
 
 STATIC = os.path.join(HERE, "static")
@@ -206,6 +206,9 @@ def start_pack_job(cfg: Dict) -> Dict:
     # 每段（= 一个 CVAT 任务）的帧数上限。浏览器内存随任务总帧数增长，
     # 所以长序列按连续时间切成若干段；分段不丢数据（全量真值仍覆盖全部事件窗）。
     group_size = int(cfg.get("group_size") or DEFAULT_GROUP_SIZE)
+    # 柔性分段：尾段小于 min_tail 帧就并入上一段，避免「只有 1 帧」的任务包
+    min_tail = int(cfg.get("min_tail") if cfg.get("min_tail") is not None
+                   else DEFAULT_MIN_TAIL)
     layout = (cfg.get("layout") or "side-by-side").strip()
 
     jid = new_job_id()
@@ -215,6 +218,7 @@ def start_pack_job(cfg: Dict) -> Dict:
            "--max-frames", str(max_frames),
            "--min-frames", str(min_frames),
            "--group-size", str(group_size),
+           "--min-tail", str(min_tail),
            "--layout", layout,
            "--fred-seq", ""]
     if seq:
@@ -806,13 +810,16 @@ class Handler(BaseHTTPRequestHandler):
                                          int(one("min", "1")))
                 plan["layout"] = one("layout", "side-by-side")
                 gs = int(one("group", "0") or 0)
+                mt = int(one("tail", str(DEFAULT_MIN_TAIL)) or 0)
                 plan["group_size"] = gs
-                # 分段数：每个序列按连续时间切，每段最多 gs 帧
-                n_seg = 0
+                plan["min_tail"] = mt
+                # 分段数 / 每段帧数：与实际打包共用同一套柔性分段规则
+                segs = []
                 for v in (plan.get("per_seq") or {}).values():
                     n = int(v.get("n_pack") or 0)
-                    n_seg += max(1, -(-n // gs)) if gs > 0 else 1
-                plan["n_segments"] = n_seg
+                    segs += segment_sizes(n, gs, mt)
+                plan["segments"] = segs
+                plan["n_segments"] = len(segs) or 1
                 return self._json(plan)
             if u.path == "/api/seq":
                 d, s = one("dir", ""), one("seq", "")

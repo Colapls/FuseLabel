@@ -88,6 +88,41 @@ DEFAULT_MIN_FRAMES = 1
 # （2560x720 -> 40 帧/块），浏览器会累积已加载 chunk，内存随任务总帧数增长，
 # 所以长序列按连续时间切成若干段，每段一个任务。
 DEFAULT_GROUP_SIZE = 100
+# 柔性分段：尾段小于该阈值时并入前一个满段，避免出现「只有 1 帧」的任务包。
+# 与 group_size 组合的含义：单段最多允许 group_size + min_tail 帧（默认 110）。
+DEFAULT_MIN_TAIL = 10
+
+
+def segment_sizes(n: int, group_size: int = DEFAULT_GROUP_SIZE,
+                  min_tail: int = DEFAULT_MIN_TAIL):
+    """把 n 帧按**连续时间**切成若干段，返回每段的帧数列表。
+
+    柔性规则（避免极小尾包）：
+      * group_size <= 0                -> 不分段，整段返回；
+      * n <= group_size + min_tail     -> 单段（允许略超 group_size）；
+      * 否则按 group_size 切满，余数 r：
+          r == 0         -> 全部是满段；
+          r >= min_tail  -> 尾段独立成包；
+          0 < r < min_tail -> 并入最后一个满段（该段 group_size + r 帧）。
+
+    例（group_size=100, min_tail=10）：
+      101 -> [101]；110 -> [110]；111 -> [100, 11]；210 -> [100, 100, 10]；
+      205 -> [100, 105]；200 -> [100, 100]。
+    分段不丢数据：所有帧仍在某个段中，只是分布变了。
+    """
+    gs = int(group_size or 0)
+    mt = max(0, int(min_tail or 0))
+    n = max(0, int(n or 0))
+    if gs <= 0 or n <= gs + mt:
+        return [n] if n else []
+    full, r = divmod(n, gs)
+    sizes = [gs] * full
+    if r:
+        if r >= mt:
+            sizes.append(r)
+        else:
+            sizes[-1] += r
+    return sizes
 
 # ---------------------------------------------------------------- 标注形状
 # 一个 shape = {label, shape, points[[x,y],..], bbox[x1,y1,x2,y2]}
@@ -608,7 +643,8 @@ def pack_ds(dataset: Path, out: Path, seqs, per_seq=None, *,
             layout: str = "side-by-side",
             auto_frames: bool = True,
             task_name: str = None,
-            group_size: int = DEFAULT_GROUP_SIZE):
+            group_size: int = DEFAULT_GROUP_SIZE,
+            min_tail: int = DEFAULT_MIN_TAIL):
     """把数据集里的 DS 序列合成 CVAT 任务（images 任务）。
 
     **任务名 / zip 名 = 原序列（视频）文件名**：WebUI 按单序列打包时显式传
@@ -616,7 +652,8 @@ def pack_ds(dataset: Path, out: Path, seqs, per_seq=None, *,
 
     * 打包帧数由 `compute_pack_plan()` 按完整视频真实帧数自动算（默认全量）。
     * **按连续时间切成若干段**（`group_size`，默认 100 帧/段），每段一个
-      CVAT 任务。CVAT 的 chunk_size 按单帧面积自动算（2560x720 -> 40 帧/块），
+      CVAT 任务。尾段若小于 `min_tail`（默认 10 帧）就并入前一段，避免出现
+      只有几帧的任务包；因此单段最多 group_size + min_tail 帧。CVAT 的 chunk_size 按单帧面积自动算（2560x720 -> 40 帧/块），
       浏览器会累积已加载 chunk，内存随任务总帧数增长，所以长序列必须分段。
       分段**不丢数据**：所有 RGB 画面仍被打包（分到不同段），window_group
       扩散后仍覆盖全部事件窗，全量真值不打折。
@@ -639,6 +676,7 @@ def pack_ds(dataset: Path, out: Path, seqs, per_seq=None, *,
     plan["auto_frames"] = bool(auto_frames)
     plan["manual_per_seq"] = None if auto_frames else int(per_seq or 0)
     plan["group_size"] = int(group_size or 0)
+    plan["min_tail"] = max(0, int(min_tail or 0))
 
     # 任务名 = 原序列（视频）文件名，保证 CVAT 里一个任务对应一段原始视频
     base_name = (task_name or "").strip() or dataset.name or "DS"
@@ -671,12 +709,13 @@ def pack_ds(dataset: Path, out: Path, seqs, per_seq=None, *,
                   else int(per_seq or 0))
         pick = uniform_pick(len(cand), n_want)
 
-        # 按连续时间分段：每段 group_size 帧，段内保持时间序
+        # 按连续时间柔性分段：每段最多 gs 帧，过小尾段并入上一段
         gs = int(group_size or 0)
-        if gs > 0 and len(pick) > gs:
-            segs = [pick[i:i + gs] for i in range(0, len(pick), gs)]
-        else:
-            segs = [pick]
+        sizes = segment_sizes(len(pick), gs, min_tail)
+        segs, off = [], 0
+        for k in sizes:
+            segs.append(pick[off:off + k])
+            off += k
 
         # 一个序列 = 一个任务家族。序列只有一个时用原序列名（与旧行为一致）；
         # 多个序列时按序列名分开（一个 CVAT 任务本来就只该是一条有序序列）。
@@ -1184,6 +1223,7 @@ def selftest():
     selftest_track()
     selftest_pack_name()
     selftest_segment()
+    selftest_flex_segment()
     print("selftest OK")
 
 
@@ -1264,7 +1304,9 @@ def selftest_segment():
              mock.patch("cv2.warpAffine", lambda src, M, size, **kw: src,
                         create=True), \
              mock.patch("cv2.line", lambda *a, **kw: None, create=True):
-            tasks = pack_ds(ds, out, [seq], task_name=seq, group_size=4)
+            # min_tail=1 关闭柔性合并：自检沿用严格切段，验证旧行为不回归
+            tasks = pack_ds(ds, out, [seq], task_name=seq,
+                            group_size=4, min_tail=1)
 
         # 10 帧 / 每段 4 帧 -> 3 段（4 + 4 + 2）
         assert len(tasks) == 3, [t["task_name"] for t in tasks]
@@ -1292,6 +1334,68 @@ def selftest_segment():
                 gids += [int(r["global_frame"])
                          for r in csv.DictReader(f)]
         assert gids == list(range(10)), gids
+
+
+def selftest_flex_segment():
+    """柔性分段自检：尾包过小必须并入前一段，且总帧数/覆盖率不打折。"""
+    # 1) 纯函数规则表（group_size=100, min_tail=10）
+    cases = {0: [], 1: [1], 100: [100], 101: [101], 110: [110],
+             111: [100, 11], 200: [100, 100], 205: [100, 105],
+             210: [100, 100, 10], 309: [100, 100, 109],
+             310: [100, 100, 100, 10]}
+    for n, want in cases.items():
+        got = segment_sizes(n, 100, 10)
+        assert got == want, (n, got, want)
+        assert sum(got) == n, (n, got)          # 分段不丢帧
+    # 关闭柔性分段（min_tail=0）与不分段（group_size=0）行为不变
+    assert segment_sizes(101, 100, 0) == [100, 1]
+    assert segment_sizes(101, 0, 10) == [101]
+    assert segment_sizes(11, 4, 2) == [4, 4, 3]
+
+    # 2) 真实打包回归：101 帧 + 每组 100 -> 只出 1 个包（101 帧），无孤立 1 帧包
+    import tempfile
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        seq, n = "SEQ_FLEX", 101
+        ds = td / "ds_flex"
+        for d in (f"rgb_frames/{seq}", "manifests", f"calibration/{seq}"):
+            (ds / d).mkdir(parents=True, exist_ok=True)
+        (ds / "calibration" / seq / "extrinsics_dvs_rgb.yaml").write_text(
+            "dvs_to_rgb:\n  matrix:\n    - [1, 0, 0]\n    - [0, 1, 0]\n"
+            "dvs_image_size: [1280, 720]\nrgb_image_size: [1280, 720]\n",
+            encoding="utf8")
+        frames = [{"id": i, "window_start_us": i * 33000,
+                   "rgb_frame_index": i, "rgb_time_us": i * 33000}
+                  for i in range(n)]
+        (ds / "manifests" / f"{seq}.json").write_text(json.dumps({
+            "window_us": 33000, "fps": 30.0, "n_video_frames": n,
+            "video_duration_us": n * 33000, "n_valid_windows": n,
+            "frames": frames,
+        }), encoding="utf8")
+        for i in range(n):
+            (ds / "rgb_frames" / seq / f"{i:06d}_rgb.jpg").write_bytes(b"x")
+        out = td / "tasks"
+        out.mkdir()
+        mod = sys.modules[__name__]
+        img = np.zeros((DVS_H, DVS_W, 3), np.uint8)
+        with mock.patch.object(mod, "imread_unicode", return_value=img), \
+             mock.patch.object(mod, "event_panel_at", return_value=img), \
+             mock.patch.object(mod, "imwrite_unicode", return_value=None), \
+             mock.patch("cv2.warpAffine", lambda src, M, size, **kw: src,
+                        create=True), \
+             mock.patch("cv2.line", lambda *a, **kw: None, create=True):
+            tasks = pack_ds(ds, out, [seq], task_name=seq,
+                            group_size=100, min_tail=10)
+        assert len(tasks) == 1 and tasks[0]["n_frames"] == 101, tasks
+        assert tasks[0]["task_name"] == seq                    # 单段不追加 _p01
+        assert not list(out.glob(f"{seq}_p02.zip")), list(out.iterdir())
+        assert tasks[0]["plan"]["min_tail"] == 10
+        covered = set()
+        with open(out / seq / "mapping.csv", encoding="utf8") as f:
+            for row in csv.DictReader(f):
+                covered.update(x for x in row["window_group"].split("|") if x)
+        assert len(covered) == n, len(covered)                 # 全量真值不打折
 
 
 def selftest_track():
@@ -1516,6 +1620,9 @@ def main():
     p.add_argument("--group-size", type=int, default=DEFAULT_GROUP_SIZE,
                    help="每段（= 一个 CVAT 任务）的帧数上限，默认 %d；"
                         "0 表示不切段（整个序列一个任务）" % DEFAULT_GROUP_SIZE)
+    p.add_argument("--min-tail", type=int, default=DEFAULT_MIN_TAIL,
+                   help="尾段小于该帧数就并入上一段（默认 %d，可避免 1 帧的"
+                        "孤立任务包；0 = 关闭柔性分段）" % DEFAULT_MIN_TAIL)
     p.add_argument("--fred-root", type=Path, default=Path("./FRED"))
     p.add_argument("--fred-seq", default="110", help="FRED 段号；空字符串则跳过")
     p.add_argument("--fred-frames", type=int, default=400)
@@ -1544,7 +1651,8 @@ def main():
                         ratio=a.frame_ratio, max_frames=a.max_frames,
                         min_frames=a.min_frames, layout=a.layout,
                         auto_frames=not a.no_auto_frames,
-                        task_name=a.task_name, group_size=a.group_size)
+                        task_name=a.task_name, group_size=a.group_size,
+                        min_tail=a.min_tail)
         if a.fred_seq:
             tasks += pack_fred(a.fred_root, a.out, a.fred_seq, a.fred_frames,
                                a.fred_runs)

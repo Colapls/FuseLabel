@@ -239,6 +239,8 @@
           <input type="number" id="packPerSeq" value="20" min="1" step="1" disabled></div>
         <div style="flex:0 0 130px"><label for="packGroup">每组帧数（每任务）</label>
           <input type="number" id="packGroup" value="100" min="0" step="10"></div>
+        <div style="flex:0 0 130px"><label for="packTail" title="尾段小于该帧数就并入上一段，避免出现只有 1 帧的任务包">尾包最小帧数</label>
+          <input type="number" id="packTail" value="10" min="0" step="1"></div>
         <div style="flex:1"><label for="packOut">任务输出目录</label>
           <input type="text" id="packOut" class="mono"></div>
       </div>
@@ -568,18 +570,21 @@ async function refreshPackPlan() {
   const ratio = auto ? (+$('packRatio').value || 1) : 1;
   const max = +$('packMax').value || 2000;
   const gs = +$('packGroup').value || 0;
+  const mt = +$('packTail').value || 0;
   box.textContent = '正在按完整视频帧数计算…';
   try {
     const p = await api('/api/pack-plan?dir=' + encodeURIComponent(dir)
       + '&seq=' + encodeURIComponent(seq)
       + '&ratio=' + encodeURIComponent(ratio)
       + '&max=' + encodeURIComponent(max)
-      + '&min=1&layout=side-by-side&group=' + encodeURIComponent(gs));
+      + '&min=1&layout=side-by-side&group=' + encodeURIComponent(gs)
+      + '&tail=' + encodeURIComponent(mt));
     CUR.packPlan = p;
     const per = Object.entries(p.per_seq || {})
       .map(([s, v]) => `    ${s}：ceil(${fmt(v.n_unique_rgb)} × ${p.ratio.toFixed(2)}) = ${fmt(v.n_pack)} 帧`)
       .join('\n');
     const nSeg = p.n_segments || 1;
+    const segSizes = (p.segments || []).map(fmt).join(' + ');
     box.textContent = [
       `完整视频   ${fmt(p.n_video_frames)} 帧  ·  ${p.duration_s.toFixed(3)} s  ·  ${p.fps.toFixed(4)} fps`,
       `事件窗     ${fmt(p.n_windows)} 个  ·  ${p.window_us/1000} ms/窗  ·  等效 ${(1e6/p.window_us).toFixed(2)} fps`,
@@ -590,8 +595,10 @@ async function refreshPackPlan() {
       ...(per ? ['逐序列：', per] : []),
       '',
       nSeg > 1
-        ? `分段：每组 ${fmt(gs)} 帧 → 切成 ${nSeg} 个 CVAT 任务（浏览器内存可控）`
-        : `分段：不分段（${fmt(p.n_pack)} 帧一个任务）`,
+        ? `分段：每组 ${fmt(gs)} 帧（尾段 < ${fmt(mt)} 帧并入上一段）→ ${nSeg} 个 CVAT 任务`
+          + (segSizes ? `：${segSizes} 帧` : '') + '（浏览器内存可控）'
+        : `分段：不分段（${fmt(p.n_pack)} 帧一个任务）`
+          + (mt > 0 && gs > 0 && p.n_pack > gs ? `，尾段 < ${fmt(mt)} 帧已并入` : ''),
       '全量真值：打包全部画面 → CVAT Track 插值 → 回填全部 ' + fmt(p.n_windows) + ' 个事件窗',
       (p.ratio < 1
         ? `⚠️ 打包比例 ${p.ratio.toFixed(2)} < 1：抽样掉的画面其事件窗将无真值`
@@ -615,6 +622,7 @@ $('packAuto').onchange = () => {
 $('packRatio').onchange = refreshPackPlan;
 $('packMax').onchange = refreshPackPlan;
 $('packGroup').onchange = refreshPackPlan;
+$('packTail').onchange = refreshPackPlan;
 
 // ---------------------------------------------------------------- 打包 CVAT 任务
 $('packBtn').onclick = async () => {
@@ -639,6 +647,7 @@ $('packBtn').onclick = async () => {
       max_frames: +$('packMax').value || 2000,
       min_frames: 1,
       group_size: +$('packGroup').value || 0,
+      min_tail: +$('packTail').value || 0,
       layout: 'side-by-side'
     });
   } catch (e) { $('packErr').textContent = e.message; btn.disabled = false; setProgress('pack', ''); return; }
@@ -655,6 +664,7 @@ $('packBtn').onclick = async () => {
       $('packLog').textContent += `\n--- ${j.state} (exit ${j.returncode}) ---`;
       if (j.state === 'done') {
         const np = (CUR.packPlan && CUR.packPlan.n_pack) || '见 tasks.csv';
+        const segSizes = ((CUR.packPlan && CUR.packPlan.segments) || []).map(fmt).join(' + ');
         const zips = j.zips || [];
         const nSeg = zips.length || 1;
         setProgress('pack', `打包完成 → <b>${nSeg} 个 CVAT 任务</b>`, 100, false);
@@ -673,7 +683,7 @@ $('packBtn').onclick = async () => {
           links +
           `<div class="muted small" style="margin-top:8px;line-height:1.7">` +
           (nSeg > 1
-            ? `共 <b>${nSeg}</b> 个任务（每组约 ${fmt(+($('packGroup').value || 0))} 帧），` +
+            ? `共 <b>${nSeg}</b> 个任务（${segSizes ? segSizes + ' 帧' : '每组约 ' + fmt(+($('packGroup').value || 0)) + ' 帧'}），` +
               `每个 zip 在 CVAT 里<b>各建一个图片任务</b>，帧数填该 zip 的帧数。` +
               `分段是为了控制浏览器内存，数据不丢。`
             : `CVAT 建「图片任务」上传 zip，帧数填 <b>${np}</b>；`) +
