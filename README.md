@@ -259,6 +259,27 @@ flowchart LR
 - 默认数据根目录为 `./data`（相对 `Video_Frame_Extraction/`），可在工具左栏改。
 - 工具会自动跳过输出目录，不会把拆帧产物当输入再扫一遍。
 
+**片段目录布局**（按「录取 → 片段」两级组织的采集，如 `20261223`）：
+
+```text
+<数据根目录>/
+├── rec_b046_s53/
+│   ├── seg_26/  { dvs.raw, rgb.mp4, dvs.json, ... }
+│   └── seg_27/  { dvs.raw, rgb.mp4, dvs.json, ... }
+└── rec_b048_s55/
+    ├── seg_09/  { dvs.raw, rgb.mp4, dvs.json, ... }
+    └── ...
+```
+
+三件套是**通用文件名**（`dvs.raw` / `rgb.mp4` / `dvs.json`），所以：
+
+- **每个片段算一条数据**，扫描会递归识别，不要求文件名唯一；
+- 序列 ID 由目录派生为 `<录取>_<片段>`（如 `rec_b048_s55_seg_09`），
+  避免所有片段都叫 `dvs` 而互相覆盖。该 ID 贯穿数据集目录名、
+  `manifests/<ID>.json`、CVAT 任务 zip 名；
+- 由 `seq_layout.resolve_sequence()` 统一给出序列 ID 与 mp4/json 路径，
+  扫描、`dvs_rgb_pipeline.py` 拆帧、预览共用同一口径；同名三件套行为不变。
+
 ### 第四步：打开拆帧 / 打包工具
 
 两种方式：
