@@ -44,6 +44,7 @@ from detect import (hexdump, load_json_fields, record_size_tests, verify_evt3,
 from evtio import TIME_LOOP, Evt3Decoder, Events, iter_evt3_blocks
 from rawio import (FrameSource, RawHeader, VideoInfo, mp4_info, parse_raw_header,
                    read_png_info, read_u16_words, write_png)
+from seq_layout import resolve_sequence
 
 WINDOW_US = 50_000
 MIN_EVENTS = 10
@@ -405,10 +406,7 @@ def cmd_diagnose(args) -> None:
         raise SystemExit(f"没找到 .raw：{' '.join(args.seq)}")
 
     for raw_path in raws:
-        seq = os.path.splitext(os.path.basename(raw_path))[0]
-        base = os.path.splitext(raw_path)[0]
-        json_path = base + ".json"
-        mp4_path = base + ".mp4"
+        seq, mp4_path, json_path = resolve_sequence(raw_path)
         header = parse_raw_header(raw_path)
         width, height = sensor_size(header)
 
@@ -495,7 +493,7 @@ def cmd_extract(args) -> None:
     metas.sort()
     ordered = [m[1] for m in metas]
     split_map, excluded = assign_splits(
-        [os.path.splitext(os.path.basename(p))[0] for p in ordered],
+        [resolve_sequence(p)[0] for p in ordered],
         args.val_ratio, args.guard)
 
     summary = {
@@ -517,7 +515,7 @@ def cmd_extract(args) -> None:
 
     t0 = time.time()
     for i, raw_path in enumerate(ordered, 1):
-        seq = os.path.splitext(os.path.basename(raw_path))[0]
+        seq, _, _ = resolve_sequence(raw_path)
         print(f"[{i}/{len(ordered)}] {seq}", flush=True)
         info = load_done(dirs, seq, args)
         reused = info is not None
@@ -658,12 +656,10 @@ def process_sequence(raw_path: str, seq: str, out: str, dirs: Dict[str, str],
                      args) -> Dict:
     header = parse_raw_header(raw_path)
     width, height = sensor_size(header)
-    base = os.path.splitext(raw_path)[0]
-    mp4_path = base + ".mp4"
-    json_path = base + ".json"
+    _, mp4_path, json_path = resolve_sequence(raw_path)
     if not os.path.exists(mp4_path):
         return {"n_windows": 0, "n_valid_windows": 0, "n_skipped_windows": 0,
-                "n_events": 0, "error": "缺少同名 mp4"}
+                "n_events": 0, "error": f"缺少配对 mp4（已找 {os.path.basename(mp4_path)}）"}
 
     video = mp4_info(mp4_path)
     win = args.window_ms * 1000

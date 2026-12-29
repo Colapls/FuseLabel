@@ -51,6 +51,7 @@ sys.path.insert(0, PIPELINE_DIR)
 from rawio import png_bytes                      # noqa: E402
 from verify_dataset import read_png_gray16       # noqa: E402
 from cvat_sync import DEFAULT_GROUP_SIZE         # noqa: E402
+from seq_layout import resolve_sequence          # noqa: E402
 
 STATIC = os.path.join(HERE, "static")
 WORKSPACE = os.path.join(HERE, "workspace.json")
@@ -92,10 +93,11 @@ def new_job_id() -> str:
 
 
 def start_job(cfg: Dict) -> Dict:
-    """拆帧：**一段视频一个数据集目录**，目录名 = 视频（raw）文件名。
+    """拆帧：**一条数据一个数据集目录**，目录名 = 序列 ID。
 
-    之前所有序列挤在一个 `run-<时间戳>/` 里，找数据不方便；现在
-    `<输出根>/<序列名>/` 一段一个，目录名跟原始 mp4 一致。
+    序列 ID 由 seq_layout.resolve_sequence 统一给出（旧数据 = 文件名，
+    片段目录 = `<录取>_<片段>`），保证每个片段单独一个目录、互不覆盖。
+    之前所有序列挤在一个 `run-<时间戳>/` 里，找数据不方便。
     """
     seqs: List[str] = cfg.get("seqs") or []
     out_root = cfg.get("out_root") or ""
@@ -107,7 +109,7 @@ def start_job(cfg: Dict) -> Dict:
     jid = new_job_id()
     steps = []
     for raw in seqs:
-        name = os.path.splitext(os.path.basename(raw))[0]
+        name = resolve_sequence(raw)[0]
         out_dir = os.path.join(out_root, name)
         cmd = [sys.executable, os.path.join(PIPELINE_DIR, "dvs_rgb_pipeline.py"),
                "extract", "--seq", raw, "--out", out_dir,
@@ -505,6 +507,12 @@ def build_mp4_index(root: str, skip: str = "", ttl: float = 20.0) -> Dict[str, s
                     stem = os.path.splitext(n)[0]
                     idx.setdefault(stem, p)
                     idx.setdefault(os.path.basename(dirpath) + "/" + stem, p)
+                    # 片段布局 <录取>/<片段>/rgb.mp4 -> 序列 ID "<录取>_<片段>"
+                    if n.lower() in ("rgb.mp4", "video.mp4"):
+                        seg = os.path.basename(dirpath)
+                        rec = os.path.basename(os.path.dirname(dirpath))
+                        if seg and rec and rec != seg:
+                            idx.setdefault(rec + "_" + seg, p)
     with VIDEO_META_LOCK:
         MP4_INDEX.update({"ts": now, "data": idx, "root": root, "skip": skip_real})
     return dict(idx)
@@ -574,7 +582,11 @@ def dataset_seq_meta(dataset_dir: str) -> Dict[str, Dict]:
 # 扫描 / 读取
 # --------------------------------------------------------------------------- #
 def scan_sequences(root: str) -> List[Dict]:
-    """列出 root 下的序列：一个序列 = 同名 .raw + .mp4 + .json 三件套。
+    """列出 root 下的序列（递归），兼容两种布局。
+
+    A. 同名三件套 `<序列名>.raw/.mp4/.json`；
+    B. 片段目录 `<录取>/<片段>/dvs.raw + rgb.mp4 + dvs.json`，每个片段算一条，
+       序列 ID = `<录取>_<片段>`（见 seq_layout.resolve_sequence）。
 
     顺带探测每条 mp4 的时长/分辨率（只读 moov 区），供前端列表展示与预览；
     剪枝跳过拆帧产物目录，那里是几十万张图片，遍历一次代价很高。
@@ -590,16 +602,16 @@ def scan_sequences(root: str) -> List[Dict]:
         for n in sorted(names):
             if not n.lower().endswith(".raw"):
                 continue
-            base = os.path.splitext(os.path.join(dirpath, n))[0]
-            mp4, js = base + ".mp4", base + ".json"
-            has_mp4 = os.path.exists(mp4)
+            raw = os.path.join(dirpath, n)
+            name, mp4, js = resolve_sequence(raw)
+            has_mp4 = os.path.isfile(mp4)
             out.append({
-                "name": os.path.splitext(n)[0],
-                "raw": os.path.join(dirpath, n),
+                "name": name,
+                "raw": raw,
                 "mp4": mp4 if has_mp4 else None,
-                "json": js if os.path.exists(js) else None,
-                "raw_bytes": os.path.getsize(os.path.join(dirpath, n)),
-                "mtime": os.path.getmtime(os.path.join(dirpath, n)),
+                "json": js if os.path.isfile(js) else None,
+                "raw_bytes": os.path.getsize(raw),
+                "mtime": os.path.getmtime(raw),
                 "video": probe_video(mp4) if has_mp4 else None,
             })
     out.sort(key=lambda d: d["name"])
