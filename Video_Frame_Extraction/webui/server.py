@@ -457,7 +457,9 @@ def start_autofill_job(cfg: Dict) -> Dict:
            "--export", export, "--out", out]
     if not bool(cfg.get("full_gt", True)):
         cmd.append("--no-full-gt")
-    if not bool(cfg.get("interpolate", True)):
+    # 默认不生成任何插值框：网页版只做「合并 + 坐标归一 + 显式全量覆盖 + 双坐标」，
+    # 拆多少个窗就如实记录多少个窗的标注。
+    if not bool(cfg.get("interpolate", False)):
         cmd.append("--no-interpolate")
 
     jid = new_job_id()
