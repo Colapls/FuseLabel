@@ -359,8 +359,9 @@ CVAT 一个任务只能吃一种媒体，`mp4 + raw` 混着传不了，所以这
      RGB 曝光时刻为中心积分，拖影严格限制在一个窗长内；标注与窗一一对应，
      真值时间精度 = 窗长（5 ms 时 200 等效 fps）。适合高速 FPV 目标。
    - **抽窗间隔（每 N 窗）**：仅「DVS 事件窗」单位有效，默认 1（每窗都打包）。
-     设 N 后每 N 个窗抽一张画布，抽中的锚点窗把标注**广播到下一个锚点之前的
-     连续事件窗**，仍覆盖全部窗，精度 = N × 窗长，人工量降为 1/N。
+     设 N 后每 N 个窗抽一张画布，**只标锚点**；自动补全默认在相邻锚点之间
+     **线性插值**补出中间窗（④ 页「补全方式」可选 `copy` 退回复制广播），
+     仍覆盖全部窗，精度 ≈ N × 窗长，人工量降为 1/N。
      面板会实时显示「候选数 / 打包帧数 / 每帧覆盖窗数 / 真值精度 / 分段数」。
 7. 确认「**任务输出目录**」（zip 落盘位置）。
 8. 点「**打包 CVAT 任务**」，完成后面板列出**全部产物 zip** 的下载链接。
@@ -462,12 +463,14 @@ python cvat_sync.py convert \
 
 > **分段打包时，把各段导出的 zip 放同一个目录**，`--export` 传目录即可一次回填全部。
 
-补全不是单纯插值，而是三步：坐标归一（右半边框减 1280 回 DVS 网格）、
+补全不是单纯插值：坐标归一（右半边框减 1280 回 DVS 网格）、
 有界插值（CVAT Track 已插成逐帧 shape；只导关键帧时 `convert` 再按段线性兜底，
-`outside="1"` 作硬边界、缺席区间不造框）、**`window_group` 广播**（按
-`mapping.csv` 记的复用关系把该画面的标注扩散到全部事件窗，这一步是复制不是插值）。
-按「DVS 事件窗」单位打包时，`window_group` 退化为单窗（间隔 > 1 时是锚点到
-下一个锚点之间的连续窗），并用 `window_group_times` 保证每个窗写回的是
+`outside="1"` 作硬边界、缺席区间不造框）、**`window_group` 补全**（按
+`mapping.csv` 记的复用关系覆盖全部事件窗）。
+按「DVS 事件窗」单位打包且间隔 > 1 时，默认**在相邻锚点之间按窗序号线性插值**
+（`anchor_interpolation()`：形状布局一致才插值，缺席区间保守复制、不凭空造框），
+不再是把一个框复制 N 次；用 `--anchor-interp copy` 可退回旧的复制广播。
+间隔 = 1 时 `window_group` 退化为单窗，并用 `window_group_times` 保证每个窗写回的是
 **它自己的** RGB 曝光时刻，不会被锚点覆盖。最终每个窗口一条记录，
 分段之间**不会互相插值**，也不会互相覆盖标注。
 
@@ -483,7 +486,8 @@ python cvat_sync.py pack --dataset ./output/<序列名> --out ./cvat_tasks --seq
 # 高速目标：以 DVS 事件窗为单位打包（每窗一张，真值精度 = 窗长）
 python cvat_sync.py pack --dataset ./output/<序列名> --out ./cvat_tasks --seqs <序列名> \
     --task-name <序列名> --pack-unit window --group-size 100
-# 折中：每 5 个窗抽一张，锚点广播后仍覆盖全部窗，精度 = 5 × 窗长
+# 折中：每 5 个窗抽一张（只标锚点），convert 默认锚点间线性插值补出中间窗
+#       --anchor-interp copy 可退回复制广播
 python cvat_sync.py pack --dataset ./output/<序列名> --out ./cvat_tasks --seqs <序列名> \
     --task-name <序列名> --pack-unit window --window-stride 5
 # 回填：--export 传目录，把各段导出的 zip 放一起即可一次回填

@@ -42,8 +42,9 @@ CVAT 是给评测集做人工标注用的。这里只干两件事：
     严格限制在一个事件窗内。
   * `window_stride`（仅 window 模式）：每 N 个事件窗抽一张画布（折中人工量）。
     被抽中的窗作为锚点，其 `window_group` = 从该锚到下一个锚之间的
-    **连续事件窗**，convert 时广播覆盖；此时真值精度 = N × 窗长，
-    仍然覆盖全部事件窗，不丢窗。
+    **连续事件窗**。convert 默认 `anchor_interp=auto`：在相邻锚点形状之间
+    按窗序号**线性插值**补出中间窗（不是复制同一组框）；`--anchor-interp copy`
+    可退回旧的复制广播。此时真值精度 ≈ N × 窗长，仍覆盖全部事件窗，不丢窗。
 
 **分段打包（group_size）**：
 CVAT 的 `chunk_size` 是按**单帧面积**自动算的（2560x720 -> 每块 40 帧），
@@ -580,7 +581,7 @@ def compute_pack_plan(dataset: Path, seqs, ratio: float = DEFAULT_RATIO,
         tail = (
             "全量真值口径（ratio=1.0）：\n"
             "  打包 %d 张画布（每窗一张，间隔 %d）→ CVAT Track 插值 → 导出后\n"
-            "  convert 用 window_group 把锚点窗的标注广播到它负责的连续事件窗，\n"
+            "  convert 按 window_group 在相邻锚点间线性插值（默认）或复制广播，\n"
             "  仍覆盖全部 %d 个事件窗；每帧覆盖 %.2f 个窗，精度 = %.1f ms。"
             % (n_pack_total, stride, n_windows, windows_per_frame,
                windows_per_frame * wus / 1000.0))
@@ -826,6 +827,70 @@ def interpolate_frame_shapes(ordered_names, shapes_by_name, boundaries=None):
                 filled[name] = src
                 n_filled += 1
     return filled, n_filled
+
+
+def _window_id(frame_id: str) -> int:
+    """`<seq>_<6位窗序号>` -> 窗序号（事件窗网格上的绝对时间轴）。"""
+    try:
+        return int(str(frame_id).rsplit("_", 1)[-1])
+    except (TypeError, ValueError):
+        return -1
+
+
+def anchor_interpolation(maps, frames):
+    """「DVS 事件窗 + 抽窗间隔 > 1」时，在相邻锚点之间线性插值出中间窗的真值。
+
+    * 输入 `maps`：`image_name -> mapping.csv 行`；`frames`：已归一/兜底插值过的
+      `image_name -> [shapes]`。
+    * 返回 `{frame_id: [shapes]}`，只包含**被插值/被复制出来**的窗；锚点窗本身
+      不出现在结果里，继续用它自己的标注。
+    * 时间轴用窗序号（事件窗等间隔，序号差 ∝ 时间差），因此跨 CVAT 任务段也
+      能连续插值，不会在段边界留空洞。
+    * 只有相邻锚点**形状布局一致**（label / shape / 点数相同）才做线性插值；
+      目标缺席（一侧为空）时保守复制前锚点的形状，绝不跨缺席区间造框。
+    * stride=1 时每个 `window_group` 只有一个窗，直接返回空 dict，
+      与旧版复制广播的输出完全一致。
+    """
+    by_seq = {}
+    for name, row in maps.items():
+        if row.get("pack_unit") != "window":
+            continue
+        grp = [x for x in (row.get("window_group") or "").split("|") if x]
+        if not grp:
+            continue
+        fid = row.get("frame_id") or ""
+        wid = _window_id(fid)
+        if wid < 0:
+            continue
+        by_seq.setdefault(row.get("seq") or "", []).append((wid, name, grp))
+
+    out = {}
+    for _seq, anchors in by_seq.items():
+        anchors.sort(key=lambda a: a[0])
+        # 全是单窗分组（stride=1）：没有可插值的中间窗
+        if all(len(g) <= 1 for _w, _n, g in anchors):
+            continue
+        for i, (a_wid, a_name, a_grp) in enumerate(anchors):
+            a_shapes = frames.get(a_name) or []
+            nxt = anchors[i + 1] if i + 1 < len(anchors) else None
+            b_wid = nxt[0] if nxt else None
+            b_shapes = frames.get(nxt[1]) or [] if nxt else None
+            linear = (b_wid is not None and b_wid > a_wid
+                      and a_shapes and b_shapes
+                      and _same_shape_layout(a_shapes, b_shapes))
+            for tf in a_grp:
+                t_wid = _window_id(tf)
+                if t_wid == a_wid:
+                    continue                      # 锚点窗用自己的标注
+                if linear:
+                    w = (t_wid - a_wid) / float(b_wid - a_wid)
+                    w = min(1.0, max(0.0, w))
+                    out[tf] = [_lerp_shape(x, y, w)
+                               for x, y in zip(a_shapes, b_shapes)]
+                elif b_shapes is None or a_shapes:
+                    # 尾段锚点 / 目标在一侧缺席：保守复制前锚点，不凭空造框
+                    out[tf] = copy.deepcopy(a_shapes)
+    return out
 
 
 # ---------------------------------------------------------------- pack: DS
@@ -1186,7 +1251,8 @@ def _seq_doc(dataset: Path, seq: str, per_frame: dict,
 
 
 def convert(dataset: Path, tasks: Path, export: Path, out: Path,
-            full_gt: bool = True, interpolate: bool = True):
+            full_gt: bool = True, interpolate: bool = True,
+            anchor_interp: str = "auto"):
     """CVAT 导出 -> 数据集标注文件（**两份**：DVS 坐标 + RGB 坐标）。
 
     * `read_cvat_xml()` 解析普通 shape 与 CVAT Track 的逐帧 shape。
@@ -1195,6 +1261,8 @@ def convert(dataset: Path, tasks: Path, export: Path, out: Path,
       扩散到**复用同一张 RGB 的全部事件窗**（rgb 打包单位），或扩散到锚点窗
       负责的连续事件窗（window 打包单位 + 抽窗间隔），并显式覆盖所有帧。
       stride=1 时 `window_group` 只有一个窗，相当于不做广播但仍是全量真值。
+      `anchor_interp=auto|linear` 时，window+stride>1 的锚点之间不再复制同一组
+      框，而是按窗序号在相邻锚点形状之间**线性插值**（`anchor_interpolation()`）。
     * CVAT 只导出关键帧时，`interpolate_frame_shapes()` 做线性兜底插值。
     * DS 序列：回填 annotations/<seq>.json（DVS 网格）+ annotations/rgb/
       <seq>.json（RGB 原生）；汇总 out/dvs.json 与 out/rgb.json。
@@ -1251,6 +1319,12 @@ def convert(dataset: Path, tasks: Path, export: Path, out: Path,
         if filled_total:
             print(f"[ok] 关键帧兜底插值补全 {filled_total} 帧", flush=True)
 
+    interp = (anchor_interpolation(maps, frames)
+              if anchor_interp in ("auto", "linear") else {})
+    if interp:
+        print(f"[info] 锚点线性插值补全 {len(interp)} 个中间事件窗"
+              f"（{anchor_interp} 模式，不再是复制广播）", flush=True)
+
     grouped = {}    # seq -> {frame_id: [shapes]}   （DS 用，DVS 网格坐标）
     scope = {}      # seq -> set(frame_id)          本次 convert 覆盖到的帧
     t_by_frame = {}  # frame_id -> RGB 曝光时刻（µs，序列内）
@@ -1278,7 +1352,7 @@ def convert(dataset: Path, tasks: Path, export: Path, out: Path,
                      if row.get("pack_unit") == "window" else [])
             for j, tf in enumerate(targets):
                 bucket = grouped.setdefault(seq, {}).setdefault(tf, [])
-                bucket.extend(shapes)
+                bucket.extend(interp.get(tf, shapes))
                 scope.setdefault(seq, set()).add(tf)
                 if j < len(times) and re.fullmatch(r"-?\d+", times[j]):
                     t_by_frame[tf] = int(times[j])
@@ -1484,6 +1558,7 @@ def selftest():
     selftest_flex_segment()
     selftest_export_no_image()
     selftest_window_unit()
+    selftest_anchor_interp()
     print("selftest OK")
 
 
@@ -1621,7 +1696,84 @@ def selftest_window_unit():
                     assert len(fr["annotations"]) == 1, fr
                     assert fr["rgb_time_us"] == frames[int(fr["frame_id"][-6:])]["rgb_time_us"]
 
+                # --- 锚点间线性插值 vs 旧复制广播：让相邻锚点的框位置不同 ---
+                xml2 = ['<?xml version="1.0" encoding="utf-8"?>',
+                        '<annotations><version>1.1</version><meta/>']
+                for r in rows:
+                    x = 100 + int(r["global_frame"]) * 10
+                    xml2.append(
+                        '<image id="%s" name="%s" width="%d" height="720">'
+                        '<box label="drone" occluded="0" xtl="%d" ytl="100"'
+                        ' xbr="%d" ybr="120" z_order="0"/></image>'
+                        % (r["global_frame"], r["image_name"], 2 * DVS_W, x, x + 20))
+                xml2.append('</annotations>')
+                xp2 = td / "export_grad.xml"
+                xp2.write_text("\n".join(xml2), encoding="utf8")
+                got = {}
+                for mode in ("linear", "copy"):
+                    od = td / f"out_grad_{mode}"
+                    convert(ds, out, xp2, od, full_gt=True, interpolate=False,
+                            anchor_interp=mode)
+                    agg = json.loads((od / "dvs.json").read_text(encoding="utf8"))
+                    assert agg["coverage"][seq] == {"labeled": n, "total": n}
+                    got[mode] = {f["frame_id"]: f["annotations"][0]["bbox"][0]
+                                 for f in agg["sequences"][seq]["frames"]}
+                # 窗 1 夹在锚点 0(x=100) 与锚点 2(x=110) 之间
+                assert abs(got["linear"][f"{seq}_000001"] - 105) < 1e-6, got["linear"]
+                assert got["copy"][f"{seq}_000001"] == 100, got["copy"]
+                assert abs(got["linear"][f"{seq}_000003"] - 115) < 1e-6, got["linear"]
+                assert got["copy"][f"{seq}_000003"] == 110, got["copy"]
+
     print("[ok] selftest_window_unit", flush=True)
+
+
+def selftest_anchor_interp():
+    """锚点线性插值：只标锚点，中间窗按窗序号线性过渡；缺席不造框；stride=1 不触发。"""
+    seq = "SEQ_INTERP"
+    fid = lambda i: f"{seq}_{i:06d}"
+    def shapes(x):
+        return [{"label": "drone", "shape": "box",
+                 "points": [[x, 100], [x + 20, 100], [x + 20, 120], [x, 120]],
+                 "bbox": [x, 100, x + 20, 120]}]
+
+    def build(blank=(), stride=1):
+        maps, frames = {}, {}
+        anchors = list(range(0, 16, stride))
+        for i, a in enumerate(anchors):
+            name = f"{i:06d}__{seq}__w{a:06d}.jpg"
+            end = anchors[i + 1] if i + 1 < len(anchors) else 16
+            grp = "|".join(fid(k) for k in range(a, end))
+            maps[name] = {"frame_id": fid(a), "window_group": grp, "seq": seq,
+                          "pack_unit": "window", "task_name": f"{seq}_p{1 + i // 2:02d}",
+                          "global_frame": str(i)}
+            frames[name] = [] if a in blank else shapes(100 + a * 10)
+        return maps, frames
+
+    # stride=4：4 个锚点（0/4/8/12），中间各 3 个窗
+    maps, frames = build(stride=4)
+    out = anchor_interpolation(maps, frames)
+    assert fid(0) not in out and fid(4) not in out     # 锚点用自己的标注
+    for a in (0, 4, 8):
+        # 窗 a+1..a+3 从 100+a*10 线性过渡到 100+(a+4)*10
+        for k in range(1, 4):
+            bbox = out[fid(a + k)][0]["bbox"]
+            assert abs(bbox[0] - (100 + (a + k) * 10)) < 1e-6, (a, k, bbox)
+    # 跨任务段（p01 / p02）也连续，不在段边界断开
+    assert abs(out[fid(5)][0]["bbox"][0] - 150) < 1e-6
+    # 尾部锚点没有下一锚点：保守复制
+    assert abs(out[fid(15)][0]["bbox"][0] - 220) < 1e-6
+
+    # 锚点 8 缺席：8 之前的窗按 4->8 插值会造框，改为复制锚点 4 的形状；
+    # 关键是绝不跨缺席区间凭空生成新位置
+    maps2, frames2 = build(blank=(8,), stride=4)
+    out2 = anchor_interpolation(maps2, frames2)
+    assert out2[fid(7)][0]["bbox"][0] == out2[fid(6)][0]["bbox"][0] == 140
+    # 8 缺席、12 才出现：9..11 保持空标注，不向前外推造假框
+    assert fid(9) not in out2 and fid(10) not in out2 and fid(11) not in out2
+
+    # stride=1：没有任何中间窗，输出为空（旧行为完全不变）
+    assert anchor_interpolation(*build(stride=1)) == {}
+    print("[ok] selftest_anchor_interp", flush=True)
 
 
 def selftest_pack_name():
@@ -2076,6 +2228,10 @@ def main():
                    help="关闭全量真值扩散，只回填命中的事件窗")
     c.add_argument("--no-interpolate", action="store_true",
                    help="关闭关键帧兜底插值")
+    c.add_argument("--anchor-interp", choices=("auto", "linear", "copy"),
+                   default="auto",
+                   help="window 打包 + 抽窗间隔 > 1 时中间窗的补全方式："
+                        "auto/linear = 相邻锚点间线性插值（默认），copy = 复制锚点框")
 
     sub.add_parser("selftest", help="自检（convert 往返 / Track / 全量真值）")
 
@@ -2114,7 +2270,8 @@ def main():
         convert(a.dataset, a.tasks, a.export,
                 a.out or (a.dataset / "annotations"),
                 full_gt=not a.no_full_gt,
-                interpolate=not a.no_interpolate)
+                interpolate=not a.no_interpolate,
+                anchor_interp=a.anchor_interp)
     else:
         selftest()
 
