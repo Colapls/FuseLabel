@@ -152,7 +152,7 @@
       <h2>③ CVAT 导出文件</h2>
       <div class="uploadbar">
         <input type="file" id="uploadInput" multiple accept=".zip,.xml">
-        <button id="useUploadDir" title="把整个上传目录作为导出源，一次补全多个分段任务">用全部上传导出</button>
+        <button id="useUploadDir" title="= webui/uploads 目录；把整批上传的分段导出一次性合并补全">用全部上传导出</button>
       </div>
       <p class="hint">CVAT 里导出 <span class="mono">CVAT for images 1.1</span>，把 zip 直接选进来即可；<b>分段任务请全部上传并点「用全部上传导出」</b>。</p>
       <div class="list" id="exportList"><div class="empty">还没有上传的导出</div></div>
@@ -161,6 +161,12 @@
         <input type="text" id="exportPath" class="mono" placeholder="上传后自动填入，也可浏览服务器上的文件">
         <button id="exportBrowse">浏览…</button>
       </div>
+      <p class="hint">
+        <b>导出源 = 装 CVAT 导出 zip/xml 的目录</b>，不是 <span class="mono">cvat_tasks</span>（那是第②步的打包任务目录），也不是数据集目录。<br>
+        分段任务把 <span class="mono">_p01…_pNN</span> 的导出全部上传后，点「用全部上传导出」会自动填入
+        <span class="mono" id="uploadDirHint"></span>；目录里所有 zip/xml 会被合并，按图片名对回 <span class="mono">mapping.csv</span>。<br>
+        只有一段时也可直接填某个 zip 的完整路径。<b>换一批数据前请清空上传目录里的旧导出</b>，否则会一起被合并。
+      </p>
     </section>
 
     <section>
@@ -495,6 +501,7 @@ $('tasksDir').onchange = refreshDiag;
   try {
     CFG = await api('/api/config');
     $('tasksDir').value = CFG.default_tasks || '';
+    $('uploadDirHint').textContent = CFG.upload_dir || 'webui/uploads';
     await loadDatasets();
     await loadExports();
   } catch (e) {
