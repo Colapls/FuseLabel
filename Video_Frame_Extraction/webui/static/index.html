@@ -168,7 +168,7 @@
 <body>
 <header>
   <h1>FuseLabel · DVS+RGB 拆帧可视化</h1>
-  <span class="sub">33 ms 事件窗 · 因果配对 RGB · (2,H,W) 事件帧</span>
+  <span class="sub">可调事件窗 · 因果配对 RGB · (2,H,W) 事件帧</span>
 </header>
 
 <main>
@@ -301,7 +301,7 @@
 
     <div class="chartbox">
       <h3>每窗事件数</h3>
-      <div class="cap">一个序列里各 33 ms 窗的事件量，OFF/ON 堆叠 —— 竖线为窗边界</div>
+      <div class="cap" id="chartCap">一个序列里各事件窗的事件量，OFF/ON 堆叠 —— 竖线为窗边界</div>
       <div class="legend">
         <span><i class="swatch" style="background:var(--series-off)"></i>OFF</span>
         <span><i class="swatch" style="background:var(--series-on)"></i>ON</span>
@@ -589,7 +589,7 @@ async function refreshPackPlan() {
       `完整视频   ${fmt(p.n_video_frames)} 帧  ·  ${p.duration_s.toFixed(3)} s  ·  ${p.fps.toFixed(4)} fps`,
       `事件窗     ${fmt(p.n_windows)} 个  ·  ${p.window_us/1000} ms/窗  ·  等效 ${(1e6/p.window_us).toFixed(2)} fps`,
       `去重画面   ${fmt(p.n_unique_rgb)} 张（复用 ${p.reuse_ratio.toFixed(2)} 窗/帧）`,
-      `→ 打包     ${fmt(p.n_pack)} 帧`,
+      `→ 打包     ${fmt(p.n_pack)} 帧（= 去重 RGB 画面数，与拆帧窗口长度无关）`,
       '',
       `计算：clamp(ceil(${fmt(p.n_unique_rgb)} × ${p.ratio.toFixed(2)}), ${p.min_frames}, ${p.max_frames}) = ${fmt(p.n_pack)}`,
       ...(per ? ['逐序列：', per] : []),
@@ -728,6 +728,8 @@ async function openDataset(dir) {
   $('dsInfo').innerHTML = `窗口 ${fmt(m.window_us/1000)} ms · 最小事件 ${m.min_events} · ` +
     `train ${(m.splits?.train||[]).length} / val ${(m.splits?.val||[]).length} / ` +
     `excluded ${(m.splits?.excluded||[]).length} · 耗时 ${m.elapsed_s}s`;
+  $('chartCap').textContent = `一个序列里各 ${fmt(m.window_us/1000)} ms 窗的事件量，`
+    + 'OFF/ON 堆叠 —— 竖线为窗边界';
   $('seqSel').innerHTML = names.map(n => {
     const vm = CUR.videoMap[n] || {};
     return `<option value="${n}">${n} · ${fmt(m.sequences[n].n_valid_windows)} 窗 · ${fmtDurShort(vm.duration_s)}</option>`;
