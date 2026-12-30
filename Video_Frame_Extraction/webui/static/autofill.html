@@ -199,9 +199,11 @@
     <section>
       <h2>这一步到底做了什么</h2>
       <ol class="steps">
+        <li><b>合并分段导出</b>：把目录里多个导出 zip/xml 合成一份逐帧标注，按图片名对回 <span class="mono">mapping.csv</span> 的 <span class="mono">frame_id</span> / <span class="mono">global_frame</span>；这就是「10 组数据合成一个 json」那一步。</li>
         <li><b>坐标归一</b>：并排画布右半边画的框自动减 1280，回到 1280×720 的 DVS 网格；跨中线的无效框丢弃。</li>
         <li><b>时间插值</b>：CVAT 的 Track 模式已经把关键帧插成逐帧 shape；若导出只有关键帧，<span class="mono">interpolate_frame_shapes</span> 再按 <span class="mono">global_frame</span> 时间序、按任务段分组线性兜底。<span class="mono">outside="1"</span> 是硬边界，目标缺席的区间保持空标注，也不会跨段拖尾。</li>
         <li><b>复用关系广播</b>：<span class="mono">mapping.csv</span> 的 <span class="mono">window_group</span> 记着每张图对应哪些事件窗，把该图的标注扩散过去，从而覆盖全部事件窗。<b>这一步是复制，不是插值</b>。按「DVS 事件窗」单位打包时每窗自己就是锚点（间隔 &gt; 1 时广播到下一个锚点之前），退化为一窗一标注。</li>
+        <li><b>显式全量覆盖</b>：<span class="mono">full_gt</span> 把<b>每一个事件窗</b>都写成一条记录（含空标注帧、每窗自己的 <span class="mono">rgb_time_us</span> / <span class="mono">timestamp_us</span> / <span class="mono">n_events</span>），而不是只写画过框的帧；汇总里 <span class="mono">coverage = {labeled, total}</span>。</li>
         <li><b>双坐标输出</b>：DVS 网格坐标回填 <span class="mono">annotations/&lt;序列&gt;.json</span>，另用标定仿射换算写 <span class="mono">annotations/rgb/&lt;序列&gt;.json</span>，并汇总 <span class="mono">dvs.json</span> / <span class="mono">rgb.json</span>（带 coverage）。</li>
       </ol>
       <p class="note">
@@ -211,6 +213,13 @@
         <b>「DVS 事件窗」</b>：每个窗一张画布、左侧取该窗自己的事件帧，标注帧数随窗长增加；
         也可设<span class="mono">抽窗间隔</span>每 N 窗抽一张，锚点广播后仍覆盖全部窗。
         上面的「标注源密度」诊断会直接给出当前任务目录的实际精度。
+      </p>
+      <p class="note">
+        <b>为什么「补全后帧数没变」？</b>用「DVS 事件窗 + 抽窗间隔 1」打包时，
+        候选画布数已经 = 全部事件窗数，广播退化成 1:1，没有可补的窗口。
+        此时补全做的是<b>合并 10 份导出 → 坐标归一 → 每窗时间对齐 → 显式写满全部窗（含空标注）→ 双坐标产物</b>，
+        <b>不增加帧数反而是对的</b>：1004 帧真值对应 1004 个 10 ms 窗，时间精度就是 10 ms。
+        只有旧口径（101 张去重 RGB 画面）才会把一组框扩散给约 10 个窗，那种"补全"才是靠复制提帧数。
       </p>
     </section>
 
