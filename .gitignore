@@ -33,6 +33,7 @@ dataset/
 annotations/
 output/
 exports/
+Video_Frame_Extraction/webui/uploads/
 *.mp4
 *.avi
 *.raw

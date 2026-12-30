@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>FuseLabel · 自动补全（CVAT 导出 → 全量真值）</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --page:#0d0d0d; --surface-1:#1a1a19; --surface-2:#232322;
+    --text-primary:#f0efec; --text-secondary:#c3c2b7; --muted:#898781;
+    --grid:#2c2c2a; --border:rgba(255,255,255,.10);
+    --series-on:#3987e5; --good:#0ca30c; --warning:#fab219; --critical:#d03b3b;
+    --radius:8px;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--page); color:var(--text-primary);
+         font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; }
+  h1 { font-size:17px; margin:0; font-weight:600; }
+  h2 { font-size:13px; margin:0 0 10px; font-weight:600; color:var(--text-secondary);
+       text-transform:uppercase; letter-spacing:.06em; }
+  header { display:flex; align-items:baseline; gap:14px; padding:14px 20px;
+           border-bottom:1px solid var(--border); }
+  header .sub { color:var(--muted); font-size:12.5px; }
+  header .back { margin-left:auto; font-size:12.5px; color:var(--series-on); }
+  main { display:grid; grid-template-columns:minmax(430px,560px) 1fr; gap:16px;
+         padding:16px 20px; align-items:start; }
+  @media (max-width:1050px) { main { grid-template-columns:1fr; } }
+  section { background:var(--surface-1); border:1px solid var(--border);
+            border-radius:var(--radius); padding:14px; margin-bottom:16px; }
+  label { display:block; font-size:12px; color:var(--text-secondary); margin:8px 0 4px; }
+  input[type=text], select { width:100%; padding:7px 9px; background:var(--surface-2);
+         color:var(--text-primary); border:1px solid var(--border);
+         border-radius:6px; font:inherit; font-size:13px; }
+  input:focus, select:focus { outline:2px solid var(--series-on); outline-offset:-1px; }
+  .row { display:flex; gap:8px; align-items:flex-end; }
+  .row > * { flex:1; }
+  .row > button { flex:0 0 auto; }
+  button { font:inherit; font-size:13px; padding:8px 12px; border-radius:6px; cursor:pointer;
+           background:var(--surface-2); color:var(--text-primary);
+           border:1px solid var(--border); }
+  button:hover { background:#2e2e2c; }
+  button.primary { background:var(--series-on); border-color:transparent; color:#fff; font-weight:600; }
+  button.primary:hover { filter:brightness(1.1); }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .muted { color:var(--muted); } .small { font-size:12px; }
+  .mono { font-family:ui-monospace,"Cascadia Code",Consolas,monospace; }
+  .err { color:var(--critical); font-size:12.5px; white-space:pre-wrap; }
+  .info { font-size:12px; color:var(--text-secondary); margin-top:7px; line-height:1.7; }
+  .hint { font-size:12px; color:var(--muted); margin:6px 0 0; line-height:1.7; }
+  .badge { font-size:11px; padding:1px 6px; border-radius:999px;
+           border:1px solid var(--border); color:var(--muted); }
+  .badge.warn { color:var(--warning); border-color:var(--warning); }
+  .badge.ok { color:var(--good); border-color:var(--good); }
+
+  /* 文件/目录选择列表 */
+  .list { max-height:190px; overflow:auto; border:1px solid var(--border);
+          border-radius:6px; background:var(--surface-2); margin-top:8px; }
+  .list button { display:block; width:100%; text-align:left; border:0; border-radius:0;
+                 background:transparent; border-bottom:1px solid rgba(255,255,255,.05);
+                 padding:6px 10px; font-size:12.5px; color:var(--text-secondary); }
+  .list button:hover { background:rgba(255,255,255,.05); }
+  .list button[aria-current=true] { background:rgba(57,135,229,.16);
+                 box-shadow:inset 3px 0 0 var(--series-on); color:var(--text-primary); }
+  .list .empty { padding:9px 10px; font-size:12px; color:var(--muted); }
+  .list .sz { float:right; color:var(--muted); font-size:11px; }
+  .uploadbar { display:flex; align-items:center; gap:8px; margin-top:8px; flex-wrap:wrap; }
+  .uploadbar input[type=file] { font-size:12px; color:var(--text-secondary); max-width:100%; }
+
+  /* 诊断卡 */
+  .diag { margin-top:10px; padding:10px; background:var(--surface-2);
+          border:1px solid var(--border); border-radius:6px;
+          font-size:12px; line-height:1.75; white-space:pre-wrap; }
+  .diag .risk { color:var(--warning); }
+
+  /* 进度 / 日志 / 结果 */
+  .progress { height:6px; border-radius:999px; background:var(--surface-2);
+              overflow:hidden; margin-top:10px; }
+  .progress > i { display:block; height:100%; width:0; background:var(--series-on);
+                  transition:width .25s ease; }
+  .progress.indet > i { width:35%; animation:slide 1.1s ease-in-out infinite; }
+  @keyframes slide { 0% { margin-left:-35%; } 100% { margin-left:100%; } }
+  .status { margin-top:6px; font-size:12.5px; color:var(--text-secondary); }
+  .status b { color:var(--text-primary); }
+  pre.log { margin:10px 0 0; max-height:230px; overflow:auto; background:#111110;
+            border:1px solid var(--border); border-radius:6px; padding:9px;
+            font:12px/1.45 ui-monospace,Consolas,monospace; color:var(--text-secondary);
+            white-space:pre-wrap; word-break:break-all; }
+  .result { margin-top:10px; padding:10px; background:var(--surface-2);
+            border:1px solid var(--border); border-radius:6px; font-size:12.5px;
+            line-height:1.8; }
+  .result table { width:100%; border-collapse:collapse; font-size:12px;
+                  font-variant-numeric:tabular-nums; margin:6px 0; }
+  .result th, .result td { text-align:right; padding:3px 8px;
+                           border-bottom:1px solid var(--border); }
+  .result th:first-child, .result td:first-child { text-align:left; }
+  .result th { color:var(--muted); font-weight:500; }
+  .dl { display:inline-block; margin:6px 8px 0 0; padding:7px 12px; border-radius:7px;
+        background:var(--series-on); color:#fff; font-weight:600; font-size:12.5px; }
+
+  /* 步骤说明 */
+  .steps { counter-reset:st; }
+  .steps li { margin:0 0 10px; font-size:12.5px; color:var(--text-secondary);
+              line-height:1.75; }
+  .steps b { color:var(--text-primary); }
+  .note { font-size:12px; color:var(--muted); line-height:1.8; }
+
+  /* 目录浏览弹窗 */
+  .modal[hidden] { display:none; }
+  .modal { position:fixed; inset:0; z-index:100; display:flex;
+           align-items:center; justify-content:center; }
+  .modal-mask { position:absolute; inset:0; background:rgba(0,0,0,.72); }
+  .modal-card { position:relative; width:min(720px,94vw); max-height:88vh; overflow:auto;
+                background:var(--surface-1); border:1px solid var(--border);
+                border-radius:12px; padding:14px; box-shadow:0 18px 60px rgba(0,0,0,.6); }
+  .modal-head { display:flex; align-items:center; gap:10px; margin-bottom:10px; }
+  .modal-head .ttl { flex:1; min-width:0; font-size:14px; font-weight:600; }
+  .modal-card .list { max-height:46vh; }
+  .crumbs { font-size:12px; color:var(--muted); word-break:break-all; margin-bottom:8px; }
+  .roots { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:10px; }
+  .roots button { font-size:11.5px; padding:4px 9px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>FuseLabel · 自动补全</h1>
+  <span class="sub">CVAT 导出 → 全量真值回填（无需敲命令）</span>
+  <a class="back" href="/">← 返回拆帧 / 打包工具</a>
+</header>
+
+<main>
+  <!-- ============ 左栏：选择文件与输出 ============ -->
+  <div>
+    <section>
+      <h2>① 选择数据集</h2>
+      <label for="dsSel">要补全的数据集（默认最近一次拆帧）</label>
+      <select id="dsSel"></select>
+      <div id="dsInfo" class="info"></div>
+      <div id="diag" class="diag">读取数据集…</div>
+    </section>
+
+    <section>
+      <h2>② 打包任务目录（mapping.csv 所在）</h2>
+      <div class="row">
+        <input type="text" id="tasksDir" class="mono" placeholder="拆帧打包时「任务输出目录」">
+        <button id="tasksBrowse">浏览…</button>
+      </div>
+      <div id="tasksInfo" class="info"></div>
+      <p class="hint">打包这一步生成的 <span class="mono">mapping.csv</span> 记录了每张图标注要回填到哪些事件窗，补全必须靠它。</p>
+    </section>
+
+    <section>
+      <h2>③ CVAT 导出文件</h2>
+      <div class="uploadbar">
+        <input type="file" id="uploadInput" multiple accept=".zip,.xml">
+        <button id="useUploadDir" title="把整个上传目录作为导出源，一次补全多个分段任务">用全部上传导出</button>
+      </div>
+      <p class="hint">CVAT 里导出 <span class="mono">CVAT for images 1.1</span>，把 zip 直接选进来即可；<b>分段任务请全部上传并点「用全部上传导出」</b>。</p>
+      <div class="list" id="exportList"><div class="empty">还没有上传的导出</div></div>
+      <label for="exportPath" style="margin-top:10px">导出源（单个 zip / xml，或装着多个导出的目录）</label>
+      <div class="row">
+        <input type="text" id="exportPath" class="mono" placeholder="上传后自动填入，也可浏览服务器上的文件">
+        <button id="exportBrowse">浏览…</button>
+      </div>
+    </section>
+
+    <section>
+      <h2>④ 输出目录与选项</h2>
+      <label for="outDir">汇总标注输出目录</label>
+      <div class="row">
+        <input type="text" id="outDir" class="mono">
+        <button id="outBrowse">浏览…</button>
+      </div>
+      <p class="hint">主产物会<b>回填到数据集自己的</b> <span class="mono">annotations/&lt;序列&gt;.json</span>；这里只是汇总 <span class="mono">dvs.json</span> / <span class="mono">rgb.json</span> 的落盘位置。</p>
+      <div style="margin-top:10px">
+        <label style="display:flex;align-items:center;gap:7px;margin:4px 0">
+          <input type="checkbox" id="optFullGt" checked style="width:auto"> 全量真值扩散（按 window_group 覆盖全部事件窗）
+        </label>
+        <label style="display:flex;align-items:center;gap:7px;margin:4px 0">
+          <input type="checkbox" id="optInterp" checked style="width:auto"> 关键帧兜底插值（CVAT 只导关键帧时线性补全）
+        </label>
+      </div>
+      <button class="primary" id="startBtn" style="width:100%;margin-top:12px">开始自动补全</button>
+      <div class="progress indet" id="fillProg" style="display:none"><i></i></div>
+      <div class="status" id="fillStatus"></div>
+      <div id="fillErr" class="err" style="margin-top:8px"></div>
+      <pre class="log" id="fillLog"></pre>
+      <div id="fillResult" class="result" style="display:none"></div>
+    </section>
+  </div>
+
+  <!-- ============ 右栏：原理说明 ============ -->
+  <div>
+    <section>
+      <h2>这一步到底做了什么</h2>
+      <ol class="steps">
+        <li><b>坐标归一</b>：并排画布右半边画的框自动减 1280，回到 1280×720 的 DVS 网格；跨中线的无效框丢弃。</li>
+        <li><b>时间插值</b>：CVAT 的 Track 模式已经把关键帧插成逐帧 shape；若导出只有关键帧，<span class="mono">interpolate_frame_shapes</span> 再按 <span class="mono">global_frame</span> 时间序、按任务段分组线性兜底。<span class="mono">outside="1"</span> 是硬边界，目标缺席的区间保持空标注，也不会跨段拖尾。</li>
+        <li><b>复用关系广播</b>：<span class="mono">mapping.csv</span> 的 <span class="mono">window_group</span> 记着每张图对应哪些事件窗，把该图的标注扩散过去，从而覆盖全部事件窗。<b>这一步是复制，不是插值</b>。</li>
+        <li><b>双坐标输出</b>：DVS 网格坐标回填 <span class="mono">annotations/&lt;序列&gt;.json</span>，另用标定仿射换算写 <span class="mono">annotations/rgb/&lt;序列&gt;.json</span>，并汇总 <span class="mono">dvs.json</span> / <span class="mono">rgb.json</span>（带 coverage）。</li>
+      </ol>
+      <p class="note">
+        注意：补全不会凭空产生更密的位置信息。若打包只有 101 个画面而事件窗有 2006 个，
+        则约 20 个窗共用同一组框，真值时间精度仍受 RGB 帧率（约 100 ms）限制；
+        对高速目标应改为「以 DVS 事件窗为单位」打包，让标注帧数随窗口长度增加。
+        上面的「标注源密度」诊断会直接给出这个比值。
+      </p>
+    </section>
+
+    <section>
+      <h2>操作步骤</h2>
+      <p class="note">
+        1. 在 CVAT 里把该数据集的所有分段任务标注完，逐个导出 <span class="mono">CVAT for images 1.1</span>。<br>
+        2. 本页上传全部导出 zip（或填服务器上已有的目录）。<br>
+        3. 确认数据集、任务目录、输出目录，点「开始自动补全」。<br>
+        4. 看日志与覆盖率，下载汇总 json 或直接用数据集里回填好的 annotations。
+      </p>
+    </section>
+  </div>
+</main>
+
+<!-- ================= 目录 / 文件浏览器 ================= -->
+<div id="browseModal" class="modal" hidden>
+  <div class="modal-mask" id="browseMask"></div>
+  <div class="modal-card">
+    <div class="modal-head">
+      <div class="ttl" id="browseTitle">浏览</div>
+      <button id="browseUp">上一级</button>
+      <button id="browseClose">关闭 (Esc)</button>
+    </div>
+    <div class="crumbs mono" id="browsePath">（快捷入口）</div>
+    <div class="roots" id="browseRoots"></div>
+    <div class="list" id="browseList"></div>
+    <div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <button class="primary" id="browsePickDir">选择当前目录</button>
+      <span class="muted small" id="browseNote"></span>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const api = async (path, body) => {
+  const r = await fetch(path, body === undefined ? {} : {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+};
+const fmt = n => n.toLocaleString('en-US');
+const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g,
+  c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtSize = b => b > 1048576 ? (b/1048576).toFixed(1)+' MB' : (b/1024).toFixed(1)+' KB';
+const dirname = p => p.replace(/[\\/][^\\/]+$/, '');
+
+let CFG = {out_root:'', upload_dir:'', default_tasks:''};
+let LAST_OUT = '';      // 上一次自动带出的输出目录，避免覆盖用户手填
+let BR = {want:'dir', target:null, path:'', title:''};
+
+// ---------------------------------------------------------------- 启动
+async function loadDatasets() {
+  const r = await api('/api/datasets?root=' + encodeURIComponent(CFG.out_root));
+  const ds = r.datasets || [];
+  const prev = $('dsSel').value;
+  $('dsSel').innerHTML = ds.map(d =>
+    `<option value="${esc(d.path)}">${esc(d.name)} · ${d.n_sequences} 序列 / ${fmt(d.n_windows)} 窗` +
+    (d.window_us ? ` · ${d.window_us/1000} ms` : '') + '</option>').join('')
+    || '<option value="">（还没有数据集）</option>';
+  $('dsSel').value = (prev && ds.some(d => d.path === prev)) ? prev : (ds.length ? ds[0].path : '');
+  await onDatasetChange();
+}
+
+async function onDatasetChange() {
+  const dir = $('dsSel').value;
+  const box = $('diag');
+  if (!dir) { $('dsInfo').textContent = ''; box.textContent = '先选一个数据集'; return; }
+  // 输出目录自动跟到 <dataset>/annotations（和命令行默认一致），用户改过就不覆盖
+  const want = dir.replace(/[\\/]+$/, '') + '/annotations';
+  if (!LAST_OUT || $('outDir').value === LAST_OUT || !$('outDir').value.trim()) {
+    $('outDir').value = want; LAST_OUT = want;
+  }
+  try {
+    const m = await api('/api/dataset?dir=' + encodeURIComponent(dir));
+    const names = Object.keys(m.sequences || {});
+    const nwin = names.reduce((a,n) => a + (m.sequences[n].n_valid_windows || 0), 0);
+    $('dsInfo').innerHTML = `窗口 <b>${m.window_us/1000} ms</b> · 序列 ${names.length} · ` +
+      `有效窗 <b>${fmt(nwin)}</b> · 最小事件 ${m.min_events}`;
+    // 复用比 / 标注源密度诊断：直接说明「补全」的时间精度上限
+    const p = await api('/api/pack-plan?dir=' + encodeURIComponent(dir)
+      + '&ratio=1&max=2000&min=1&layout=side-by-side&group=100&tail=10');
+    const ratio = p.reuse_ratio || 1;
+    const lines = [
+      `事件窗      ${fmt(p.n_windows)} 个 · ${p.window_us/1000} ms/窗`,
+      `去重 RGB    ${fmt(p.n_unique_rgb)} 张画面（= 可标注帧数）`,
+      `标注源密度  ${fmt(p.n_pack)} 帧 · 复用 ${ratio.toFixed(2)} 窗/帧`,
+      '',
+      ratio > 5
+        ? `⚠ 每个标注画面会广播到约 ${ratio.toFixed(1)} 个事件窗，`
+          + `真值时间精度受 RGB 帧率（约 ${(ratio*p.window_us/1000).toFixed(0)} ms）限制。`
+        : `✓ 标注画面与事件窗接近 1:1，时间精度接近窗长。`
+    ];
+    box.innerHTML = esc(lines.join('\n')).replace(/⚠[^\n]*/, s => `<span class="risk">${s}</span>`);
+  } catch (e) {
+    box.textContent = '诊断读取失败：' + e.message;
+  }
+}
+
+// ---------------------------------------------------------------- 已上传导出
+async function loadExports() {
+  const r = await api('/api/exports');
+  const xs = r.exports || [];
+  const cur = $('exportPath').value;
+  $('exportList').innerHTML = xs.length
+    ? xs.map(x => `<button data-p="${esc(x.path)}" aria-current="${x.path===cur}">` +
+        `${esc(x.name)}<span class="sz">${fmtSize(x.size)}</span></button>`).join('')
+    : '<div class="empty">还没有上传的导出</div>';
+  $('exportList').querySelectorAll('button[data-p]').forEach(b => {
+    b.onclick = () => { $('exportPath').value = b.dataset.p; loadExports(); };
+  });
+}
+$('useUploadDir').onclick = () => {
+  $('exportPath').value = CFG.upload_dir;
+  loadExports();
+};
+$('uploadInput').onchange = async e => {
+  const files = [...e.target.files];
+  if (!files.length) return;
+  $('fillErr').textContent = '';
+  $('fillStatus').textContent = `正在上传 ${files.length} 个导出…`;
+  try {
+    const paths = [];
+    for (const f of files) {
+      const r = await fetch('/api/upload-export?name=' + encodeURIComponent(f.name),
+                            {method:'POST', body:f});
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || r.statusText);
+      paths.push(j.path);
+    }
+    $('fillStatus').textContent = '';
+    // 单个就直接用它；多个导出（分段任务）自动切成目录模式
+    $('exportPath').value = paths.length > 1 ? CFG.upload_dir : paths[0];
+    await loadExports();
+  } catch (err) {
+    $('fillErr').textContent = '上传失败：' + err.message;
+    $('fillStatus').textContent = '';
+  }
+  e.target.value = '';
+};
+
+// ---------------------------------------------------------------- 目录/文件浏览器
+function openBrowser(want, target, title) {
+  BR = {want, target, path:'', title};
+  $('browseTitle').textContent = title;
+  $('browseNote').textContent = want === 'dir'
+    ? '点目录进入，再点「选择当前目录」'
+    : '点目录进入；点 zip / xml 直接选它，也可用「选择当前目录」选整个目录';
+  $('browseModal').hidden = false;
+  loadBrowse('');
+}
+function closeBrowser() { $('browseModal').hidden = true; }
+async function loadBrowse(path) {
+  BR.path = path || '';
+  $('browsePath').textContent = BR.path || '（快捷入口：数据根 / 输出根 / 上传目录）';
+  try {
+    const r = await api('/api/browse?path=' + encodeURIComponent(BR.path)
+      + '&only=' + (BR.want === 'dir' ? 'dirs' : 'export'));
+    $('browseRoots').innerHTML = (r.roots || []).map(x =>
+      `<button data-p="${esc(x)}">${esc(x)}</button>`).join('');
+    $('browseRoots').querySelectorAll('button[data-p]').forEach(b =>
+      b.onclick = () => loadBrowse(b.dataset.p));
+    $('browseUp').disabled = !r.parent;
+    $('browseUp').onclick = () => loadBrowse(r.parent);
+    $('browsePickDir').disabled = !BR.path;
+    const rows = [
+      ...(r.dirs || []).map(d => `<button class="bdir" data-d="${esc(d.path)}">[目录] ${esc(d.name)} /</button>`),
+      ...(r.files || []).map(f => `<button class="bfile" data-f="${esc(f.path)}">` +
+          `[文件] ${esc(f.name)}<span class="sz">${fmtSize(f.size)}</span></button>`)
+    ].join('');
+    $('browseList').innerHTML = rows || '<div class="empty">（空目录）</div>';
+    $('browseList').querySelectorAll('button[data-d]').forEach(b =>
+      b.onclick = () => loadBrowse(b.dataset.d));
+    $('browseList').querySelectorAll('button[data-f]').forEach(b =>
+      b.onclick = () => { $(BR.target).value = b.dataset.f; closeBrowser(); });
+  } catch (e) {
+    $('browseList').innerHTML = `<div class="empty err">${esc(e.message)}</div>`;
+  }
+}
+$('browsePickDir').onclick = () => {
+  if (!BR.path) return;
+  $(BR.target).value = BR.path;
+  closeBrowser();
+};
+$('browseClose').onclick = closeBrowser;
+$('browseMask').onclick = closeBrowser;
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && !$('browseModal').hidden) closeBrowser();
+});
+$('tasksBrowse').onclick = () => openBrowser('dir', 'tasksDir', '选择打包任务目录（含 mapping.csv）');
+$('outBrowse').onclick   = () => openBrowser('dir', 'outDir', '选择汇总标注输出目录');
+$('exportBrowse').onclick= () => openBrowser('file', 'exportPath', '选择 CVAT 导出（zip / xml / 目录）');
+
+// ---------------------------------------------------------------- 执行补全
+function setProgress(text, busy, pct) {
+  const bar = $('fillProg');
+  bar.style.display = text ? 'block' : 'none';
+  bar.classList.toggle('indet', busy === true);
+  bar.querySelector('i').style.width = (pct == null ? 100 : pct) + '%';
+  $('fillStatus').innerHTML = text || '';
+}
+function renderResult(j) {
+  const s = j.summary;
+  const box = $('fillResult');
+  if (!s) { box.style.display = 'none'; return; }
+  const cov = s.coverage || {};
+  const rows = Object.entries(cov).map(([k,v]) =>
+    `<tr><td>${esc(k)}</td><td>${fmt(v.labeled)}</td><td>${fmt(v.total)}</td>` +
+    `<td>${v.total ? (100*v.labeled/v.total).toFixed(1)+' %' : '—'}</td></tr>`).join('');
+  const totalLab = Object.values(cov).reduce((a,v) => a + (v.labeled||0), 0);
+  const totalAll = Object.values(cov).reduce((a,v) => a + (v.total||0), 0);
+  const files = (s.files || []).map(p => {
+    const n = p.split(/[\\/]/).pop();
+    return `<a class="dl" href="/api/autofill-file?id=${encodeURIComponent(j.id)}` +
+           `&name=${encodeURIComponent(n)}" download>下载 ${esc(n)}</a>`;
+  }).join('');
+  box.innerHTML = `<b>补全完成</b> · 全量真值 ${s.full_ground_truth ? '开启' : '关闭'}` +
+    `<div>覆盖率合计 <b>${fmt(totalLab)} / ${fmt(totalAll)}</b> 帧有框` +
+    `（空标注帧 = 目标缺席，属于正常结果）</div>` +
+    (rows ? `<table><tr><th>序列</th><th>有框帧</th><th>总帧</th><th>占比</th></tr>${rows}</table>` : '') +
+    `<div class="muted small">输出目录：<span class="mono">${esc(j.out_dir)}</span></div>` + files;
+  box.style.display = '';
+}
+
+$('startBtn').onclick = async () => {
+  $('fillErr').textContent = ''; $('fillLog').textContent = '';
+  $('fillResult').style.display = 'none';
+  const payload = {
+    dataset: $('dsSel').value.trim(),
+    tasks: $('tasksDir').value.trim(),
+    export: $('exportPath').value.trim(),
+    out: $('outDir').value.trim(),
+    full_gt: $('optFullGt').checked,
+    interpolate: $('optInterp').checked,
+  };
+  const btn = $('startBtn'); btn.disabled = true;
+  setProgress('正在启动补全…', true);
+  let job;
+  try { job = await api('/api/autofill', payload); }
+  catch (e) {
+    $('fillErr').textContent = e.message; btn.disabled = false; setProgress(''); return;
+  }
+  const poll = setInterval(async () => {
+    let j;
+    try { j = await api('/api/job?id=' + encodeURIComponent(job.id)); }
+    catch (e) { return; }
+    $('fillLog').textContent = j.log.join('\n');
+    $('fillLog').scrollTop = $('fillLog').scrollHeight;
+    if (j.state === 'running') setProgress('正在补全…（坐标归一 → 插值 → 扩散）', true);
+    if (j.state !== 'running') {
+      clearInterval(poll); btn.disabled = false;
+      $('fillLog').textContent += `\n--- ${j.state} (exit ${j.returncode}) ---`;
+      if (j.state === 'done') { setProgress('✓ 补全完成', false, 100); renderResult(j); }
+      else { setProgress('❌ 失败，看下面的日志', false, 100); $('fillErr').textContent = '补全失败，检查日志'; }
+    }
+  }, 700);
+};
+
+$('dsSel').onchange = onDatasetChange;
+
+(async () => {
+  try {
+    CFG = await api('/api/config');
+    $('tasksDir').value = CFG.default_tasks || '';
+    await loadDatasets();
+    await loadExports();
+  } catch (e) {
+    $('diag').textContent = '初始化失败：' + e.message;
+  }
+})();
+</script>
+</body>
+</html>

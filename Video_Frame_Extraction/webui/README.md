@@ -52,6 +52,25 @@ python webui/selftest.py
    下载 `<序列名>.zip`（分段时是 `<序列名>_p01/_p02...`）→
    传到 CVAT 建图片任务（**左 DVS / 右 RGB** 并排图，**在左侧 DVS 上标注**）。
 
+## 自动补全页（`/autofill.html`）
+
+标注完成后，把 CVAT 导出变成全量真值，不用敲命令。CVAT 顶栏「拆帧 / 打包工具」
+**左侧**的「自动补全」按钮直达本页，工具页右上角也有入口。
+
+页面四步：**选数据集 → 选打包任务目录（含 `mapping.csv`）→ 选 CVAT 导出 → 选输出目录**，
+点「开始自动补全」后实时日志、进度、覆盖率与汇总文件下载都在页面上。
+
+- **导出怎么给**：CVAT 导出一般下载在使用者本机，而服务在服务器上，所以提供两条路——
+  直接 `<input type=file>` **上传**（落到 `webui/uploads/`，多个分段导出自动切到
+  「用全部上传导出」目录模式），或用「浏览…」挑服务器上已有的 zip / xml / 目录。
+- **目录浏览**：`GET /api/browse` 只列目录项和文件大小/时间，不读文件内容，
+  且严格限制在 `data_root` / `out_root` / `uploads` 三个根之内。
+- **标注源密度诊断**：显示事件窗数、去重 RGB 画面数、复用比。
+  复用比 = 事件窗数 / 可标注画面数；比值越大，说明补全越是把同一组框复制给多个窗，
+  真值时间精度越受 RGB 帧率限制（高速目标要改用「以 DVS 事件窗为单位」打包）。
+- 后端就是子进程调用 `cvat_sync.py convert`，与命令行完全同一份代码、同一份口径；
+  复用 `/api/job` 的任务/日志机制，完成后读 `dvs.json` 的 `coverage` 展示结果。
+
 ## 结果页能看什么
 
 | 区域 | 内容 |
@@ -91,6 +110,12 @@ python webui/selftest.py
 | GET  | `/api/seq?dir=&seq=` | 读 `manifests/<seq>.json` |
 | GET  | `/api/img?dir=&seq=&id=&kind=` | 图片：`rgb` / `ev_raw` / `ev_preview` |
 | GET  | `/api/events?dir=&seq=&id=` | 某窗的事件流（npz） |
+| GET  | `/api/pack-plan?dir=&...` | 打包帧数计算，补全页用来算标注源密度 / 复用比 |
+| GET  | `/api/browse?path=&only=` | 浏览允许根目录下的目录与文件（选输出目录 / 导出文件） |
+| GET  | `/api/exports` | 列出浏览器上传到 `uploads/` 的 CVAT 导出 |
+| POST | `/api/upload-export?name=` | 上传 CVAT 导出 zip / xml（**原始字节，不是 JSON**） |
+| POST | `/api/autofill` | 发起自动补全（`cvat_sync.py convert`），返回 job id |
+| GET  | `/api/autofill-file?id=&name=` | 下载补全作业的汇总 `dvs.json` / `rgb.json` |
 
 ## 已知边界
 

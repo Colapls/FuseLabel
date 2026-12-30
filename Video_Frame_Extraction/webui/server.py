@@ -26,6 +26,10 @@ API:
     GET  /api/events?dir=&seq=&id=     取某窗的事件流（npz）
     GET  /api/pack-plan?dir=&ratio=&max=&min=   按完整视频真实帧数自动算打包帧数
     POST /api/pack              打包 CVAT 任务（auto_frames / frame_ratio / layout）
+    GET  /api/browse?path=&filter=  浏览允许目录下的子目录/文件（给前端选文件、选输出目录）
+    GET  /api/exports           列出浏览器上传上来的 CVAT 导出
+    POST /api/upload-export     上传 CVAT 导出 zip/xml（原始字节，非 JSON）
+    POST /api/autofill          发起自动补全（cvat_sync.py convert），返回 job id
 """
 from __future__ import annotations
 
@@ -265,6 +269,8 @@ def _pump(jid: str) -> None:
         job["progress"] = ""
         job["ended"] = time.time()
         job["zips"] = _collect_zips(job)
+        if job.get("kind") == "autofill":
+            job["summary"] = read_autofill_summary(job)
 
 
 def _collect_zips(job: dict) -> List[str]:
@@ -288,6 +294,196 @@ def _collect_zips(job: dict) -> List[str]:
         return []
     found.sort(key=lambda p: os.path.basename(p))
     return found
+
+
+# --------------------------------------------------------------------------- #
+# 自动补全（CVAT 导出 -> 全量真值）的后端支撑
+# --------------------------------------------------------------------------- #
+# 页面上要「选文件」，但 CVAT 导出是下载到使用者本机的，服务却在服务器上。
+# 所以给两条路：浏览器上传（uploads/）或从服务器已允许的目录里浏览挑选。
+# 目录浏览只读目录项/文件属性，不返回文件内容，且严格限制在几个根目录内。
+UPLOAD_DIR = os.path.join(HERE, "uploads")
+EXPORT_EXTS = (".zip", ".xml")
+MAX_UPLOAD = 512 * 1024 * 1024
+
+
+def allowed_roots() -> List[str]:
+    """允许浏览的根目录：数据根、输出根、以及浏览器上传目录。"""
+    cfg = load_config()
+    roots = []
+    for key in ("data_root", "out_root"):
+        p = cfg.get(key)
+        if p and os.path.isdir(p):
+            rp = os.path.realpath(p)
+            if rp not in roots:
+                roots.append(rp)
+    try:
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+    except OSError:
+        pass
+    rp = os.path.realpath(UPLOAD_DIR)
+    if rp not in roots:
+        roots.append(rp)
+    return roots
+
+
+def _in_roots(path: str, roots: List[str]) -> bool:
+    return any(path == r or path.startswith(r + os.sep) for r in roots)
+
+
+def config_payload() -> Dict:
+    """/api/config 的返回值：配置 + 环境预检 + 补全页要用的默认路径。"""
+    cfg = load_config()
+    cfg["env"] = check_environment()
+    cfg["upload_dir"] = os.path.realpath(UPLOAD_DIR)
+    cfg["default_tasks"] = os.path.join(
+        os.path.realpath(cfg["out_root"] or "."), "cvat_tasks")
+    return cfg
+
+
+def browse(path: str, only: str = "all") -> Dict:
+    """列目录：给前端文件选择器用。path 为空时把几个根目录作为快捷入口返回。
+
+    only=dirs   只要子目录（选输出目录/导出目录）
+    only=export 子目录 + CVAT 导出（zip/xml）
+    only=all    子目录 + 全部文件（但只列名字与大小，不读内容）
+    """
+    roots = allowed_roots()
+    empty = {"path": "", "parent": "", "roots": roots,
+             "dirs": [{"name": r, "path": r} for r in roots],
+             "files": [], "exists": True}
+    if not path:
+        return empty
+    p = os.path.realpath(path)
+    if not _in_roots(p, roots):
+        raise PermissionError("只能浏览数据根目录 / 输出根目录 / 上传目录之下的路径")
+    if not os.path.isdir(p):
+        raise FileNotFoundError(f"目录不存在：{path}")
+    dirs, files = [], []
+    try:
+        with os.scandir(p) as it:
+            for e in it:
+                if e.name.startswith("."):
+                    continue
+                ep = os.path.join(p, e.name)
+                if e.is_dir():
+                    dirs.append({"name": e.name, "path": ep})
+                elif e.is_file() and only != "dirs":
+                    ok = (only == "all") or e.name.lower().endswith(EXPORT_EXTS)
+                    if ok:
+                        try:
+                            st = e.stat()
+                        except OSError:
+                            st = None
+                        files.append({"name": e.name, "path": ep,
+                                      "size": st.st_size if st else 0,
+                                      "mtime": st.st_mtime if st else 0})
+    except OSError as exc:
+        raise OSError(f"读目录失败：{exc}") from exc
+    dirs.sort(key=lambda d: d["name"])
+    files.sort(key=lambda d: d["name"])
+    # 根目录的「上一级」回到快捷入口，避免越出允许范围
+    parent = "" if not any(p.startswith(r + os.sep) for r in roots) else os.path.dirname(p)
+    return {"path": p, "parent": parent, "roots": roots,
+            "dirs": dirs, "files": files, "exists": True}
+
+
+def list_exports() -> List[Dict]:
+    try:
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        out = []
+        for name in sorted(os.listdir(UPLOAD_DIR)):
+            if not name.lower().endswith(EXPORT_EXTS):
+                continue
+            p = os.path.join(UPLOAD_DIR, name)
+            if os.path.isfile(p):
+                st = os.stat(p)
+                out.append({"name": name, "path": p, "size": st.st_size,
+                            "mtime": st.st_mtime})
+        return out
+    except OSError:
+        return []
+
+
+def start_autofill_job(cfg: Dict) -> Dict:
+    """把 CVAT 导出回填成全量真值 = 命令行 `cvat_sync.py convert` 的网页版。
+
+    与拆帧/打包共用 JOBS + _pump，前端轮询 /api/job 就能拿到日志与结果。
+    """
+    dataset = (cfg.get("dataset") or "").strip()
+    tasks = (cfg.get("tasks") or "").strip()
+    export = (cfg.get("export") or "").strip()
+    out = (cfg.get("out") or "").strip() or (
+        os.path.join(dataset, "annotations") if dataset else "")
+
+    if not dataset:
+        raise ValueError("请先选择要补全的数据集")
+    if not os.path.isfile(os.path.join(dataset, "manifest.json")):
+        raise ValueError(f"{dataset} 里没有 manifest.json，不是数据集目录")
+    if not tasks:
+        raise ValueError("请选择打包任务目录（含 mapping.csv）")
+    if not os.path.isdir(tasks):
+        raise ValueError(f"任务目录不存在：{tasks}")
+    if not export:
+        raise ValueError("请选择 CVAT 导出文件（zip / xml）或装着多个导出的目录")
+    if not os.path.exists(export):
+        raise ValueError(f"导出路径不存在：{export}")
+    if os.path.isdir(export):
+        n = sum(1 for f in os.listdir(export) if f.lower().endswith(EXPORT_EXTS))
+        if not n:
+            raise ValueError(f"导出目录里没有 zip / xml：{export}")
+    elif not export.lower().endswith(EXPORT_EXTS):
+        raise ValueError("导出请选 CVAT 的 .zip 或 annotations.xml")
+
+    has_map = any(files and "mapping.csv" in files
+                  for _root, _dirs, files in os.walk(tasks))
+    if not has_map:
+        raise ValueError(f"任务目录下没有找到 mapping.csv：{tasks}\n"
+                         "（要在「拆帧 / 打包工具」里先打包 CVAT 任务，"
+                         "convert 靠 mapping.csv 把标注对回事件窗）")
+
+    cmd = [sys.executable, os.path.join(PIPELINE_DIR, "cvat_sync.py"),
+           "convert", "--dataset", dataset, "--tasks", tasks,
+           "--export", export, "--out", out]
+    if not bool(cfg.get("full_gt", True)):
+        cmd.append("--no-full-gt")
+    if not bool(cfg.get("interpolate", True)):
+        cmd.append("--no-interpolate")
+
+    jid = new_job_id()
+    job = {"id": jid, "state": "running", "cmd": cmd, "out_dir": out,
+           "log": [], "progress": "", "returncode": None,
+           "started": time.time(), "kind": "autofill",
+           "dataset": dataset, "tasks": tasks, "export": export,
+           "summary_path": os.path.join(out, "dvs.json")}
+    with JOBS_LOCK:
+        JOBS[jid] = job
+
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    proc = subprocess.Popen(cmd, cwd=PIPELINE_DIR, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                            errors="replace", env=env, bufsize=1)
+    job["proc"] = proc
+    threading.Thread(target=_pump, args=(jid,), daemon=True).start()
+    return job
+
+
+def read_autofill_summary(job: Dict) -> Optional[Dict]:
+    """完成后读汇总 dvs.json 的 coverage，让网页直接显示「补了多少窗」。"""
+    p = job.get("summary_path")
+    if not p or not os.path.isfile(p):
+        return None
+    try:
+        doc = load_json(p)
+    except (OSError, ValueError):
+        return None
+    out_dir = job.get("out_dir") or ""
+    files = [os.path.join(out_dir, n) for n in ("dvs.json", "rgb.json")
+             if os.path.isfile(os.path.join(out_dir, n))]
+    return {"coverage": doc.get("coverage", {}),
+            "full_ground_truth": doc.get("full_ground_truth"),
+            "coordinate_system": doc.get("coordinate_system"),
+            "files": files}
 
 
 # --------------------------------------------------------------------------- #
@@ -781,10 +977,33 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if u.path in ("/", "/index.html"):
                 return self._static("index.html", "text/html; charset=utf-8")
+            if u.path == "/autofill.html":
+                return self._static("autofill.html", "text/html; charset=utf-8")
             if u.path == "/api/config":
-                cfg = load_config()
-                cfg["env"] = check_environment()
-                return self._json(cfg)
+                return self._json(config_payload())
+            if u.path == "/api/browse":
+                try:
+                    return self._json(browse(one("path", ""), one("only", "all")))
+                except PermissionError as exc:
+                    return self._error(str(exc), 403)
+                except (OSError, FileNotFoundError) as exc:
+                    return self._error(str(exc), 404)
+            if u.path == "/api/exports":
+                return self._json({"exports": list_exports(),
+                                   "upload_dir": os.path.realpath(UPLOAD_DIR)})
+            if u.path == "/api/autofill-file":
+                jid, name = one("id", ""), one("name", "")
+                with JOBS_LOCK:
+                    job = JOBS.get(jid) or {}
+                files = ((job.get("summary") or {}).get("files") or [])
+                fp = next((p for p in files
+                           if os.path.basename(p) == name), "")
+                if not fp or not os.path.isfile(fp):
+                    return self._error("汇总文件还没生成", 404)
+                with open(fp, "rb") as f:
+                    return self._send(200, f.read(), "application/json; charset=utf-8",
+                                      {"Content-Disposition":
+                                       f'attachment; filename="{name}"'})
             if u.path == "/api/job":
                 with JOBS_LOCK:
                     job = JOBS.get(one("id", ""))
@@ -862,6 +1081,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
+        # 上传是原始字节，不能走 _body() 的 JSON 解析
+        if u.path == "/api/upload-export":
+            try:
+                return self._upload_export(urllib.parse.parse_qs(u.query))
+            except Exception as exc:                   # noqa: BLE001
+                return self._error(f"{type(exc).__name__}: {exc}", 500)
         try:
             body = self._body()
             if u.path == "/api/config":
@@ -870,8 +1095,7 @@ class Handler(BaseHTTPRequestHandler):
                     if k in body:
                         cfg[k] = str(body[k])
                 save_config(cfg)
-                cfg["env"] = check_environment()
-                return self._json(cfg)
+                return self._json(config_payload())
             if u.path == "/api/scan":
                 root = body.get("root") or load_config()["data_root"]
                 return self._json({"root": root, "sequences": scan_sequences(root)})
@@ -888,9 +1112,43 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self._error(str(exc), 400)
                 return self._json({k: v for k, v in job.items() if k != "proc"})
+            if u.path == "/api/autofill":
+                try:
+                    job = start_autofill_job(body)
+                except ValueError as exc:
+                    return self._error(str(exc), 400)
+                return self._json({k: v for k, v in job.items() if k != "proc"})
             return self._error("没有这个接口", 404)
         except Exception as exc:                       # noqa: BLE001
             self._error(f"{type(exc).__name__}: {exc}", 500)
+
+    # -- CVAT 导出上传 ---------------------------------------------------- #
+    def _upload_export(self, q):
+        """接收浏览器选中的 CVAT 导出 zip / annotations.xml，落到 uploads/。
+
+        用原始字节 + 查询串里的文件名，比 multipart / base64 简单，也不吃内存峰值。
+        """
+        name = os.path.basename(((q.get("name") or [""])[0] or "").replace("\\", "/"))
+        if not name.lower().endswith(EXPORT_EXTS):
+            return self._error("只接受 CVAT 导出的 .zip 或 .xml", 400)
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0:
+            return self._error("空文件", 400)
+        if n > MAX_UPLOAD:
+            return self._error("文件超过 512 MB 上限", 400)
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        path = os.path.join(UPLOAD_DIR, name)
+        left = n
+        with open(path, "wb") as f:
+            while left > 0:
+                chunk = self.rfile.read(min(1024 * 1024, left))
+                if not chunk:
+                    break
+                f.write(chunk)
+                left -= len(chunk)
+        if left:
+            return self._error("上传不完整", 400)
+        return self._json({"name": name, "path": path, "size": n})
 
     # -- 图片 ------------------------------------------------------------ #
     def _serve_image(self, d: str, seq: str, fid: str, kind: str):
