@@ -36,10 +36,11 @@
   }
   header .sub { color: var(--muted); font-size: 12.5px; }
   header .back { margin-left: auto; font-size: 12.5px; color: var(--series-on); }
-  main { display: grid; grid-template-columns: 404px 1fr; gap: 16px; padding: 16px 20px; align-items: start; }
-  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+  main { display: grid; grid-template-columns: minmax(0, 404px) minmax(0, 1fr);
+         gap: 16px; padding: 16px 20px; align-items: start; }
+  @media (max-width: 1100px) { main { grid-template-columns: minmax(0, 1fr); } }
   section { background: var(--surface-1); border: 1px solid var(--border);
-            border-radius: var(--radius); padding: 14px; margin-bottom: 16px; }
+            border-radius: var(--radius); padding: 14px; margin-bottom: 16px; min-width: 0; }
   label { display: block; font-size: 12px; color: var(--text-secondary); margin: 8px 0 4px; }
   input[type=text], input[type=number], select {
     width: 100%; padding: 7px 9px; background: var(--surface-2); color: var(--text-primary);
@@ -47,7 +48,26 @@
   }
   input:focus, select:focus { outline: 2px solid var(--series-on); outline-offset: -1px; }
   .row { display: flex; gap: 8px; }
-  .row > * { flex: 1; }
+  .row > * { flex: 1; min-width: 0; }
+
+  /* 打包表单：统一 6 列网格，各字段严格按列对齐；窄屏自动折成 2 列，不挤压控件 */
+  .form { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
+          gap: 8px 10px; align-items: end; margin-top: 10px; }
+  .form > .f { grid-column: span 2; min-width: 0; }
+  .form > .f.span4 { grid-column: span 4; }
+  .form > .f.span6 { grid-column: 1 / -1; }
+  .form > .f > label { margin: 0 0 4px; min-height: 18px; }
+  .form > .f input, .form > .f select { min-width: 0; }
+  .form > .f .check { display: flex; align-items: center; gap: 7px; height: 36px;
+                      font-size: 12px; color: var(--text-secondary); }
+  .form > .f .check input { flex: none; margin: 0; }
+  .form > .f .hint { line-height: 1.6; margin: 0; overflow-wrap: anywhere; }
+  #packPlanBox { overflow-wrap: anywhere; }
+  @media (max-width: 600px) {
+    .form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .form > .f { grid-column: span 1; }
+    .form > .f.span4, .form > .f.span6 { grid-column: 1 / -1; }
+  }
   button {
     font: inherit; font-size: 13px; padding: 8px 12px; border-radius: 6px; cursor: pointer;
     background: var(--surface-2); color: var(--text-primary); border: 1px solid var(--border);
@@ -238,43 +258,36 @@
       <select id="packDs"></select>
       <label for="packSeq">要打包的序列（一次一条；zip 名 = 原视频文件名）</label>
       <select id="packSeq"></select>
-      <div class="row" style="margin-top:8px">
-        <div style="flex:0 0 120px"><label for="packPerSeq">每序列帧数</label>
+      <div class="form">
+        <div class="f"><label for="packPerSeq">每序列帧数</label>
           <input type="number" id="packPerSeq" value="20" min="1" step="1" disabled></div>
-        <div style="flex:0 0 130px"><label for="packGroup">每组帧数（每任务）</label>
+        <div class="f"><label for="packGroup" title="每组帧数（每个 CVAT 任务）">每组帧数（每任务）</label>
           <input type="number" id="packGroup" value="100" min="0" step="10"></div>
-        <div style="flex:0 0 130px"><label for="packTail" title="尾段小于该帧数就并入上一段，避免出现只有 1 帧的任务包">尾包最小帧数</label>
+        <div class="f"><label for="packTail" title="尾段小于该帧数就并入上一段，避免出现只有 1 帧的任务包">尾包最小帧数</label>
           <input type="number" id="packTail" value="10" min="0" step="1"></div>
-        <div style="flex:1"><label for="packOut">任务输出目录</label>
-          <input type="text" id="packOut" class="mono"></div>
-      </div>
-      <div class="row" style="margin-top:8px;align-items:flex-end;gap:8px">
-        <div style="flex:0 0 auto;padding-bottom:8px">
-          <label style="display:flex;align-items:center;gap:6px;margin:0;white-space:nowrap">
-            <input type="checkbox" id="packAuto" checked> 自动计算帧数
-          </label>
-        </div>
-        <div style="flex:1"><label for="packRatio">打包比例</label>
-          <input type="number" id="packRatio" value="1.0" min="0.01" max="1" step="0.05"></div>
-        <div style="flex:1"><label for="packMax">帧数上限</label>
-          <input type="number" id="packMax" value="10000" min="1" step="1"></div>
-      </div>
-      <div class="row" style="margin-top:8px;align-items:flex-end;gap:8px">
-        <div style="flex:0 0 240px">
+
+        <div class="f span4">
           <label for="packUnit" title="rgb=一张去重 RGB 画面；window=一个 DVS 事件窗（左侧取该窗自己的事件帧）">打包单位</label>
           <select id="packUnit">
             <option value="rgb">去重 RGB 画面（默认 / 旧行为）</option>
             <option value="window">DVS 事件窗（每窗一张，精度=窗长）</option>
-          </select>
-        </div>
-        <div style="flex:0 0 150px">
-          <label for="packStride" title="仅「DVS 事件窗」单位有效：每 N 个窗抽一张画布，锚点广播覆盖到下一个锚点之前">抽窗间隔（每 N 窗）</label>
-          <input type="number" id="packStride" value="1" min="1" step="1">
-        </div>
-        <div class="muted small" style="flex:1;padding-bottom:8px;line-height:1.5" id="packUnitHint"></div>
+          </select></div>
+        <div class="f"><label for="packStride" title="仅「DVS 事件窗」单位有效：每 N 个窗抽一张画布，锚点广播覆盖到下一个锚点之前">抽窗间隔（每 N 窗）</label>
+          <input type="number" id="packStride" value="1" min="1" step="1"></div>
+
+        <div class="f"><label for="packAuto">自动计算帧数</label>
+          <div class="check"><input type="checkbox" id="packAuto" checked><span>按真实帧数</span></div></div>
+        <div class="f"><label for="packRatio">打包比例</label>
+          <input type="number" id="packRatio" value="1.0" min="0.01" max="1" step="0.05"></div>
+        <div class="f"><label for="packMax">帧数上限</label>
+          <input type="number" id="packMax" value="10000" min="1" step="1"></div>
+
+        <div class="f span6"><label for="packOut">任务输出目录</label>
+          <input type="text" id="packOut" class="mono"></div>
+        <div class="f span6 muted small hint" id="packUnitHint"></div>
       </div>
       <div id="packPlanBox" class="muted small"
-           style="margin:10px 0;padding:10px;background:var(--surface-2);border:1px solid var(--border);border-radius:6px;white-space:pre-wrap;line-height:1.65;min-height:64px">选择数据集后显示帧数计算…</div>
+           style="margin:10px 0;padding:10px;background:var(--surface-2);border:1px solid var(--border);border-radius:6px;white-space:pre-wrap;line-height:1.65">选择数据集后显示帧数计算…</div>
       <button class="primary" id="packBtn" style="width:100%">打包 CVAT 任务</button>
       <div class="progress indent" id="packProg" style="display:none"><i></i></div>
       <div class="status" id="packStatus"></div>
