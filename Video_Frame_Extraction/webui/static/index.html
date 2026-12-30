@@ -231,6 +231,8 @@
         CVAT <b>不能</b>直接上传 mp4 + raw（一个任务只吃一种媒体类型）。
         这一步把抽好的数据集做成 CVAT 任务素材：<b>左 DVS / 右 RGB 并排等大</b>（各 1280×720），
         下载 zip 后传到 CVAT 建任务。<b>标注只在左侧 DVS 上画</b>，右侧 RGB 仅作对照。
+        高速目标建议把<b>打包单位</b>切到「DVS 事件窗」：每窗一张画布，左侧取该窗自己的事件帧，
+        真值时间精度 = 窗长（5 ms 时 200 等效 fps），不再受 RGB 帧率限制。
       </p>
       <label for="packDs">要打包的数据集</label>
       <select id="packDs"></select>
@@ -255,7 +257,21 @@
         <div style="flex:1"><label for="packRatio">打包比例</label>
           <input type="number" id="packRatio" value="1.0" min="0.01" max="1" step="0.05"></div>
         <div style="flex:1"><label for="packMax">帧数上限</label>
-          <input type="number" id="packMax" value="2000" min="1" step="1"></div>
+          <input type="number" id="packMax" value="10000" min="1" step="1"></div>
+      </div>
+      <div class="row" style="margin-top:8px;align-items:flex-end;gap:8px">
+        <div style="flex:0 0 240px">
+          <label for="packUnit" title="rgb=一张去重 RGB 画面；window=一个 DVS 事件窗（左侧取该窗自己的事件帧）">打包单位</label>
+          <select id="packUnit">
+            <option value="rgb">去重 RGB 画面（默认 / 旧行为）</option>
+            <option value="window">DVS 事件窗（每窗一张，精度=窗长）</option>
+          </select>
+        </div>
+        <div style="flex:0 0 150px">
+          <label for="packStride" title="仅「DVS 事件窗」单位有效：每 N 个窗抽一张画布，锚点广播覆盖到下一个锚点之前">抽窗间隔（每 N 窗）</label>
+          <input type="number" id="packStride" value="1" min="1" step="1">
+        </div>
+        <div class="muted small" style="flex:1;padding-bottom:8px;line-height:1.5" id="packUnitHint"></div>
       </div>
       <div id="packPlanBox" class="muted small"
            style="margin:10px 0;padding:10px;background:var(--surface-2);border:1px solid var(--border);border-radius:6px;white-space:pre-wrap;line-height:1.65;min-height:64px">选择数据集后显示帧数计算…</div>
@@ -570,9 +586,17 @@ async function refreshPackPlan() {
   if (!seq) { box.textContent = '该数据集没有可打包的序列'; return; }
   const auto = $('packAuto').checked;
   const ratio = auto ? (+$('packRatio').value || 1) : 1;
-  const max = +$('packMax').value || 2000;
+  const max = +$('packMax').value || 10000;
   const gs = +$('packGroup').value || 0;
   const mt = +$('packTail').value || 0;
+  const unit = $('packUnit').value;
+  const stride = Math.max(1, +$('packStride').value || 1);
+  $('packStride').disabled = unit !== 'window';
+  $('packUnitHint').textContent = unit === 'window'
+    ? (stride > 1
+        ? `每 ${stride} 个事件窗抽一张；锚点标注广播覆盖到下一个锚点前，精度 = ${stride} × 窗长，仍覆盖全部窗。`
+        : '每个事件窗一张画布，左侧是该窗自己的事件帧，真值时间精度 = 窗长；右侧 RGB 仅作对照。')
+    : '按去重 RGB 画面打包；窗口切细不会增加可标注画面，真值精度受 RGB 帧率限制。';
   box.textContent = '正在按完整视频帧数计算…';
   try {
     const p = await api('/api/pack-plan?dir=' + encodeURIComponent(dir)
@@ -580,20 +604,29 @@ async function refreshPackPlan() {
       + '&ratio=' + encodeURIComponent(ratio)
       + '&max=' + encodeURIComponent(max)
       + '&min=1&layout=side-by-side&group=' + encodeURIComponent(gs)
-      + '&tail=' + encodeURIComponent(mt));
+      + '&tail=' + encodeURIComponent(mt)
+      + '&unit=' + encodeURIComponent(unit)
+      + '&stride=' + encodeURIComponent(stride));
     CUR.packPlan = p;
+    const isWin = p.pack_unit === 'window';
     const per = Object.entries(p.per_seq || {})
-      .map(([s, v]) => `    ${s}：ceil(${fmt(v.n_unique_rgb)} × ${p.ratio.toFixed(2)}) = ${fmt(v.n_pack)} 帧`)
+      .map(([s, v]) => `    ${s}：候选 ${fmt(v.n_candidates)} → ceil(${fmt(v.n_candidates)} × ${p.ratio.toFixed(2)}) = ${fmt(v.n_pack)} 帧`)
       .join('\n');
     const nSeg = p.n_segments || 1;
     const segSizes = (p.segments || []).map(fmt).join(' + ');
     box.textContent = [
       `完整视频   ${fmt(p.n_video_frames)} 帧  ·  ${p.duration_s.toFixed(3)} s  ·  ${p.fps.toFixed(4)} fps`,
       `事件窗     ${fmt(p.n_windows)} 个  ·  ${p.window_us/1000} ms/窗  ·  等效 ${(1e6/p.window_us).toFixed(2)} fps`,
-      `去重画面   ${fmt(p.n_unique_rgb)} 张（复用 ${p.reuse_ratio.toFixed(2)} 窗/帧）`,
-      `→ 打包     ${fmt(p.n_pack)} 帧（= 去重 RGB 画面数，与拆帧窗口长度无关）`,
+      `去重画面   ${fmt(p.n_unique_rgb)} 张（同一 RGB 帧被 ${p.reuse_ratio.toFixed(2)} 个事件窗复用）`,
+      isWin
+        ? `打包单位   DVS 事件窗 · 抽窗间隔 ${p.window_stride}（候选 ${fmt(p.n_candidates)} 张）`
+        : `打包单位   去重 RGB 画面（候选 ${fmt(p.n_candidates)} 张）`,
+      `→ 打包     ${fmt(p.n_pack)} 帧 · 每帧覆盖 ${(p.windows_per_frame || 0).toFixed(2)} 个事件窗`,
+      isWin
+        ? `真值精度   ${(p.windows_per_frame * p.window_us / 1000).toFixed(1)} ms（= ${p.window_stride} × ${p.window_us/1000} ms 窗长）`
+        : `真值精度   ~${(p.windows_per_frame * p.window_us / 1000).toFixed(0)} ms（受 RGB 帧率限制）`,
       '',
-      `计算：clamp(ceil(${fmt(p.n_unique_rgb)} × ${p.ratio.toFixed(2)}), ${p.min_frames}, ${p.max_frames}) = ${fmt(p.n_pack)}`,
+      `计算：clamp(ceil(${fmt(p.n_candidates)} × ${p.ratio.toFixed(2)}), ${p.min_frames}, ${p.max_frames}) = ${fmt(p.n_pack)}`,
       ...(per ? ['逐序列：', per] : []),
       '',
       nSeg > 1
@@ -601,14 +634,16 @@ async function refreshPackPlan() {
           + (segSizes ? `：${segSizes} 帧` : '') + '（浏览器内存可控）'
         : `分段：不分段（${fmt(p.n_pack)} 帧一个任务）`
           + (mt > 0 && gs > 0 && p.n_pack > gs ? `，尾段 < ${fmt(mt)} 帧已并入` : ''),
-      '全量真值：打包全部画面 → CVAT Track 插值 → 回填全部 ' + fmt(p.n_windows) + ' 个事件窗',
+      '全量真值：CVAT Track 插值 → convert 按 window_group 回填全部 ' + fmt(p.n_windows) + ' 个事件窗',
       (p.ratio < 1
         ? `⚠️ 打包比例 ${p.ratio.toFixed(2)} < 1：抽样掉的画面其事件窗将无真值`
-        : (p.n_pack < p.n_unique_rgb
-          ? `⚠️ 帧数上限截断：只打包 ${fmt(p.n_pack)} / ${fmt(p.n_unique_rgb)} 个画面，`
+        : (p.n_pack < p.n_candidates
+          ? `⚠️ 帧数上限截断：只打包 ${fmt(p.n_pack)} / ${fmt(p.n_candidates)} 张候选画面，`
             + `其余画面的事件窗将无真值`
-          : `✓ 覆盖完整：${fmt(p.n_unique_rgb)} 个画面全覆盖 ${fmt(p.n_windows)} 个事件窗`)),
-      '布局：左 DVS / 右 RGB 并排等大（各 1280×720），只在左侧 DVS 上标注'
+          : `✓ 覆盖完整：${fmt(p.n_pack)} 张画布全覆盖 ${fmt(p.n_windows)} 个事件窗`)),
+      (isWin
+        ? '布局：左=该窗自己的事件帧 / 右=配对 RGB（仅对照），只在左侧 DVS 上标注'
+        : '布局：左 DVS / 右 RGB 并排等大（各 1280×720），只在左侧 DVS 上标注')
     ].join('\n');
     if (auto) $('packPerSeq').value = p.n_pack;
   } catch (e) {
@@ -625,6 +660,8 @@ $('packRatio').onchange = refreshPackPlan;
 $('packMax').onchange = refreshPackPlan;
 $('packGroup').onchange = refreshPackPlan;
 $('packTail').onchange = refreshPackPlan;
+$('packUnit').onchange = refreshPackPlan;
+$('packStride').onchange = refreshPackPlan;
 
 // ---------------------------------------------------------------- 打包 CVAT 任务
 $('packBtn').onclick = async () => {
@@ -646,11 +683,13 @@ $('packBtn').onclick = async () => {
       auto_frames: $('packAuto').checked,
       per_seq: +$('packPerSeq').value,
       frame_ratio: +$('packRatio').value || 1,
-      max_frames: +$('packMax').value || 2000,
+      max_frames: +$('packMax').value || 10000,
       min_frames: 1,
       group_size: +$('packGroup').value || 0,
       min_tail: +$('packTail').value || 0,
-      layout: 'side-by-side'
+      layout: 'side-by-side',
+      pack_unit: $('packUnit').value,
+      window_stride: Math.max(1, +$('packStride').value || 1)
     });
   } catch (e) { $('packErr').textContent = e.message; btn.disabled = false; setProgress('pack', ''); return; }
 
@@ -659,7 +698,9 @@ $('packBtn').onclick = async () => {
     $('packLog').textContent = j.log.join('\n');
     $('packLog').scrollTop = $('packLog').scrollHeight;
     if (j.state === 'running') {
-      setProgress('pack', '正在打包…（每帧要重算事件面板）', null, true);
+      setProgress('pack', $('packUnit').value === 'window'
+        ? '正在打包…（每窗读取事件帧 + 仿射配对 RGB）'
+        : '正在打包…（每帧要重算事件面板）', null, true);
     }
     if (j.state !== 'running') {
       clearInterval(poll); btn.disabled = false;

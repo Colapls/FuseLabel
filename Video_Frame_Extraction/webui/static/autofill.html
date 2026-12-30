@@ -195,14 +195,16 @@
       <ol class="steps">
         <li><b>坐标归一</b>：并排画布右半边画的框自动减 1280，回到 1280×720 的 DVS 网格；跨中线的无效框丢弃。</li>
         <li><b>时间插值</b>：CVAT 的 Track 模式已经把关键帧插成逐帧 shape；若导出只有关键帧，<span class="mono">interpolate_frame_shapes</span> 再按 <span class="mono">global_frame</span> 时间序、按任务段分组线性兜底。<span class="mono">outside="1"</span> 是硬边界，目标缺席的区间保持空标注，也不会跨段拖尾。</li>
-        <li><b>复用关系广播</b>：<span class="mono">mapping.csv</span> 的 <span class="mono">window_group</span> 记着每张图对应哪些事件窗，把该图的标注扩散过去，从而覆盖全部事件窗。<b>这一步是复制，不是插值</b>。</li>
+        <li><b>复用关系广播</b>：<span class="mono">mapping.csv</span> 的 <span class="mono">window_group</span> 记着每张图对应哪些事件窗，把该图的标注扩散过去，从而覆盖全部事件窗。<b>这一步是复制，不是插值</b>。按「DVS 事件窗」单位打包时每窗自己就是锚点（间隔 &gt; 1 时广播到下一个锚点之前），退化为一窗一标注。</li>
         <li><b>双坐标输出</b>：DVS 网格坐标回填 <span class="mono">annotations/&lt;序列&gt;.json</span>，另用标定仿射换算写 <span class="mono">annotations/rgb/&lt;序列&gt;.json</span>，并汇总 <span class="mono">dvs.json</span> / <span class="mono">rgb.json</span>（带 coverage）。</li>
       </ol>
       <p class="note">
-        注意：补全不会凭空产生更密的位置信息。若打包只有 101 个画面而事件窗有 2006 个，
-        则约 20 个窗共用同一组框，真值时间精度仍受 RGB 帧率（约 100 ms）限制；
-        对高速目标应改为「以 DVS 事件窗为单位」打包，让标注帧数随窗口长度增加。
-        上面的「标注源密度」诊断会直接给出这个比值。
+        注意：补全不会凭空产生更密的位置信息。若按旧口径打包只有 101 个画面而事件窗有 2006 个，
+        则约 20 个窗共用同一组框，真值时间精度仍受 RGB 帧率（约 100 ms）限制。
+        对高速目标请在<span class="mono">拆帧 / 打包工具</span>页把<b>打包单位</b>改成
+        <b>「DVS 事件窗」</b>：每个窗一张画布、左侧取该窗自己的事件帧，标注帧数随窗长增加；
+        也可设<span class="mono">抽窗间隔</span>每 N 窗抽一张，锚点广播后仍覆盖全部窗。
+        上面的「标注源密度」诊断会直接给出当前任务目录的实际精度。
       </p>
     </section>
 
@@ -284,18 +286,41 @@ async function onDatasetChange() {
     const nwin = names.reduce((a,n) => a + (m.sequences[n].n_valid_windows || 0), 0);
     $('dsInfo').innerHTML = `窗口 <b>${m.window_us/1000} ms</b> · 序列 ${names.length} · ` +
       `有效窗 <b>${fmt(nwin)}</b> · 最小事件 ${m.min_events}`;
-    // 复用比 / 标注源密度诊断：直接说明「补全」的时间精度上限
+  } catch (e) {
+    box.textContent = '数据集读取失败：' + e.message;
+    return;
+  }
+  await refreshDiag();
+}
+
+// 标注源密度诊断：按**任务目录里实际的打包单位**算，说明补全的时间精度上限
+async function refreshDiag() {
+  const dir = $('dsSel').value;
+  const box = $('diag');
+  if (!dir) { box.textContent = '先选一个数据集'; return; }
+  try {
+    const ti = await api('/api/tasks-info?dir=' + encodeURIComponent($('tasksDir').value.trim()));
+    const isWin = ti.pack_unit === 'window';
+    $('tasksInfo').textContent = ti.n_tasks
+      ? `${ti.n_tasks} 个任务 · ${fmt(ti.n_frames)} 张画布 · 覆盖 ${fmt(ti.n_covered_windows)} 个事件窗 · ` +
+        (isWin ? `打包单位 DVS 事件窗（间隔 ${ti.window_stride}）` : '打包单位 去重 RGB 画面')
+      : '任务目录里还没有 mapping.csv（先在拆帧打包页生成任务）';
     const p = await api('/api/pack-plan?dir=' + encodeURIComponent(dir)
-      + '&ratio=1&max=2000&min=1&layout=side-by-side&group=100&tail=10');
-    const ratio = p.reuse_ratio || 1;
+      + '&ratio=1&max=10000&min=1&layout=side-by-side&group=100&tail=10'
+      + '&unit=' + encodeURIComponent(ti.pack_unit)
+      + '&stride=' + encodeURIComponent(ti.window_stride));
+    const wpf = p.windows_per_frame || 1;
+    const ms = wpf * p.window_us / 1000;
     const lines = [
       `事件窗      ${fmt(p.n_windows)} 个 · ${p.window_us/1000} ms/窗`,
-      `去重 RGB    ${fmt(p.n_unique_rgb)} 张画面（= 可标注帧数）`,
-      `标注源密度  ${fmt(p.n_pack)} 帧 · 复用 ${ratio.toFixed(2)} 窗/帧`,
+      `去重 RGB    ${fmt(p.n_unique_rgb)} 张画面`,
+      `打包单位    ${isWin ? 'DVS 事件窗（间隔 ' + p.window_stride + '）' : '去重 RGB 画面'}`,
+      `标注源密度  ${fmt(p.n_pack)} 张画布 · 每帧覆盖 ${wpf.toFixed(2)} 窗`,
+      `真值精度    ${ms.toFixed(1)} ms`,
       '',
-      ratio > 5
-        ? `⚠ 每个标注画面会广播到约 ${ratio.toFixed(1)} 个事件窗，`
-          + `真值时间精度受 RGB 帧率（约 ${(ratio*p.window_us/1000).toFixed(0)} ms）限制。`
+      wpf > 5
+        ? `⚠ 每张画布的标注会广播到约 ${wpf.toFixed(1)} 个事件窗，`
+          + `真值时间精度约 ${ms.toFixed(0)} ms，高速目标可能错位。`
         : `✓ 标注画面与事件窗接近 1:1，时间精度接近窗长。`
     ];
     box.innerHTML = esc(lines.join('\n')).replace(/⚠[^\n]*/, s => `<span class="risk">${s}</span>`);
@@ -464,6 +489,7 @@ $('startBtn').onclick = async () => {
 };
 
 $('dsSel').onchange = onDatasetChange;
+$('tasksDir').onchange = refreshDiag;
 
 (async () => {
   try {

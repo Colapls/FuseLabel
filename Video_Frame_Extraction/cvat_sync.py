@@ -29,6 +29,22 @@ CVAT 是给评测集做人工标注用的。这里只干两件事：
 帧的曝光时刻为准**：取 [T_rgb-win/2, T_rgb+win/2) 的事件重新积分，保证
 左右两幅图说的是同一瞬间。
 
+**打包单位（pack_unit，2026-12-30）**：
+  * `rgb`（默认，旧行为）：一张画布 = 一张去重 RGB 画面，左侧 DVS 面板以
+    T_rgb 为中心重新积分，右侧是配对 RGB。窗口切得再细（如 5 ms）也不会
+    增加可标注画面，真值时间精度受 RGB 帧率限制（约 100 ms 级）。
+    靠 `window_group` 把一张图的标注**广播**到复用同一 RGB 的全部事件窗。
+  * `window`：一张画布 = 一个 DVS 事件窗，左侧直接取该窗落盘的
+    `ev_frames/<seq>/<id>_evframe.png`（OFF/ON 计数图着色），右侧仍是
+    该窗因果配对的 RGB（**仅作对照**）。标注与事件窗一一对应，
+    `window_group` 退化为单窗，真值时间精度 = 窗长（5 ms 时 200 等效 fps），
+    适合高速 FPV 目标。左面板不再以 RGB 曝光时刻为中心积分，因此拖影
+    严格限制在一个事件窗内。
+  * `window_stride`（仅 window 模式）：每 N 个事件窗抽一张画布（折中人工量）。
+    被抽中的窗作为锚点，其 `window_group` = 从该锚到下一个锚之间的
+    **连续事件窗**，convert 时广播覆盖；此时真值精度 = N × 窗长，
+    仍然覆盖全部事件窗，不丢窗。
+
 **分段打包（group_size）**：
 CVAT 的 `chunk_size` 是按**单帧面积**自动算的（2560x720 -> 每块 40 帧），
 浏览器会累积已加载的 chunk，所以浏览器内存是**随任务总帧数**增长的。
@@ -82,7 +98,10 @@ from dvs_rgb_pipeline import (build_event_frame, imread_unicode,   # noqa: E402
 DVS_W = 1280
 DVS_H = 720
 DEFAULT_RATIO = 1.0
-DEFAULT_MAX_FRAMES = 2000
+# 每个序列的打包帧数预算上限。浏览器内存由 group_size 分段控制（每段一个
+# CVAT 任务），因此这里给得宽一些：5 ms 窗的一条 240 s 序列有 2006 个窗，
+# 若上限仍是 2000，window 单位全量打包会被静默截掉 6 个窗。
+DEFAULT_MAX_FRAMES = 10000
 DEFAULT_MIN_FRAMES = 1
 # 每段（= 一个 CVAT 任务）的帧数上限。CVAT 的 chunk_size 按单帧面积自动算
 # （2560x720 -> 40 帧/块），浏览器会累积已加载 chunk，内存随任务总帧数增长，
@@ -91,6 +110,19 @@ DEFAULT_GROUP_SIZE = 100
 # 柔性分段：尾段小于该阈值时并入前一个满段，避免出现「只有 1 帧」的任务包。
 # 与 group_size 组合的含义：单段最多允许 group_size + min_tail 帧（默认 110）。
 DEFAULT_MIN_TAIL = 10
+# 打包单位：rgb = 去重 RGB 画面（旧行为）；window = DVS 事件窗（每窗一张画布）
+DEFAULT_PACK_UNIT = "rgb"
+VALID_PACK_UNITS = ("rgb", "window")
+# window 模式下「每 N 个事件窗抽一张」，1 = 每窗都打包
+DEFAULT_WINDOW_STRIDE = 1
+
+
+def normalize_pack_unit(value) -> str:
+    """命令行 / HTTP 传来的打包单位 -> 规范值，非法值一律退回 rgb（旧行为）。"""
+    v = str(value or "").strip().lower()
+    if v in ("window", "windows", "dvs", "event", "events", "窗", "事件窗"):
+        return "window"
+    return "rgb"
 
 
 def segment_sizes(n: int, group_size: int = DEFAULT_GROUP_SIZE,
@@ -332,6 +364,30 @@ def event_panel_at(dataset: Path, seq: str, t_us: int, half_us: int,
     return polarity_image(off, on)
 
 
+def event_panel_from_png(dataset: Path, seq: str, wid: int,
+                         width: int = DVS_W, height: int = DVS_H):
+    """某**事件窗自己**落盘的事件帧 -> 极性着色图（window 打包单位专用）。
+
+    `ev_frames/<seq>/<id:06d>_evframe.png` 是 (2H, W) 的 16 位灰度 PNG，
+    上半 OFF 计数图、下半 ON 计数图（见 dvs_rgb_pipeline.stack_event_frame）。
+    直接拆成 (off, on) 交给 polarity_image，配色与 event_panel_at 完全一致。
+
+    与 event_panel_at 的区别：这里**不会**从相邻窗借事件，也不会以 RGB 曝光
+    时刻为中心重新积分 —— 画面严格等于该窗 [window_start_us, window_end_us)
+    内的事件，所以窗长 5 ms 时拖影也被限制在 5 ms 内。
+    """
+    p = Path(dataset) / "ev_frames" / seq / f"{int(wid):06d}_evframe.png"
+    img = imread_unicode(p, cv2.IMREAD_UNCHANGED)
+    if img is None or img.ndim != 2 or img.shape[0] < 2:
+        return None
+    h = img.shape[0] // 2
+    off, on = img[:h], img[h:]
+    if off.shape[:2] != (height, width):
+        off = cv2.resize(off, (width, height), interpolation=cv2.INTER_NEAREST)
+        on = cv2.resize(on, (width, height), interpolation=cv2.INTER_NEAREST)
+    return polarity_image(off, on)
+
+
 # ---------------------------------------------------------------- 打包辅助
 def mirror_affine_x(m: np.ndarray, dvs_width: int = DVS_W) -> np.ndarray:
     """把厂商的 dvs_to_rgb 仿射在 x 方向改正（左右镜像）。
@@ -426,16 +482,23 @@ def _clamp_pack(n_unique: int, ratio: float, lo: int, hi: int) -> int:
 
 def compute_pack_plan(dataset: Path, seqs, ratio: float = DEFAULT_RATIO,
                       max_frames: int = DEFAULT_MAX_FRAMES,
-                      min_frames: int = DEFAULT_MIN_FRAMES) -> dict:
-    """根据**完整视频的真实帧数**自动算打包帧数，并把中间量与公式全部返回。
+                      min_frames: int = DEFAULT_MIN_FRAMES,
+                      pack_unit: str = DEFAULT_PACK_UNIT,
+                      window_stride: int = DEFAULT_WINDOW_STRIDE) -> dict:
+    """根据 manifests 的**实测值**自动算打包帧数，并把中间量与公式全部返回。
 
     基础量全部从 manifests/<seq>.json 实测读出，不做任何估算：
       n_video_frames  完整视频帧数（mp4 的 stts 帧数）
       n_windows       有效事件窗总数
-      n_unique_rgb    按 rgb_frame_index 去重后的不同画面数（= CVAT 候选帧数）
+      n_unique_rgb    按 rgb_frame_index 去重后的不同画面数
       duration_s/fps  视频时长与帧率
 
-    公式：每序列 n_pack = clamp(ceil(n_unique_rgb × ratio), min_frames, max_frames)
+    打包单位：
+      * rgb    （默认）：候选 = 去重 RGB 画面，n_candidates = n_unique_rgb；
+      * window        ：候选 = 每个事件窗一张，配合 window_stride 每 N 窗抽一张，
+                        n_candidates = ceil(有效事件窗数 / stride)。
+
+    公式：每序列 n_pack = clamp(ceil(n_candidates × ratio), min_frames, max_frames)
           ratio 默认 1.0（全量），配合 CVAT Track 插值得到全量真值。
     """
     dataset = Path(dataset)
@@ -443,11 +506,14 @@ def compute_pack_plan(dataset: Path, seqs, ratio: float = DEFAULT_RATIO,
     all_seqs = (sorted(d.name for d in rgb_root.iterdir() if d.is_dir())
                 if rgb_root.is_dir() else [])
     seqs = [s for s in (list(seqs) if seqs else all_seqs) if s in all_seqs]
+    unit = normalize_pack_unit(pack_unit)
+    stride = max(1, int(window_stride or 1)) if unit == "window" else 1
 
     per_seq = {}
     n_video_frames = 0
     n_windows = 0
     n_unique_rgb = 0
+    n_candidates = 0
     duration_s = 0.0
     fps_list = []
     window_us = None
@@ -459,19 +525,23 @@ def compute_pack_plan(dataset: Path, seqs, ratio: float = DEFAULT_RATIO,
         man = json.loads(mp.read_text(encoding="utf8"))
         frames = man.get("frames", [])
         uniq = len({int(f["rgb_frame_index"]) for f in frames})
-        n_pack = _clamp_pack(uniq, ratio, min_frames, max_frames)
+        n_win = int(man.get("n_valid_windows") or len(frames))
+        cand = uniq if unit == "rgb" else int(math.ceil(len(frames) / stride))
+        n_pack = _clamp_pack(cand, ratio, min_frames, max_frames)
         dur = int(man.get("video_duration_us") or 0) / 1e6
         per_seq[seq] = {
             "n_video_frames": int(man.get("n_video_frames") or 0),
-            "n_windows": int(man.get("n_valid_windows") or len(frames)),
+            "n_windows": n_win,
             "n_unique_rgb": uniq,
+            "n_candidates": cand,
             "n_pack": n_pack,
             "fps": round(float(man.get("fps") or 0), 4),
             "duration_s": round(dur, 6),
         }
         n_video_frames += per_seq[seq]["n_video_frames"]
-        n_windows += per_seq[seq]["n_windows"]
+        n_windows += n_win
         n_unique_rgb += uniq
+        n_candidates += cand
         duration_s += dur
         if man.get("fps"):
             fps_list.append(float(man["fps"]))
@@ -481,39 +551,69 @@ def compute_pack_plan(dataset: Path, seqs, ratio: float = DEFAULT_RATIO,
     n_pack_total = sum(v["n_pack"] for v in per_seq.values())
     fps = round(sum(fps_list) / len(fps_list), 4) if fps_list else 0.0
     reuse = n_windows / n_unique_rgb if n_unique_rgb else 0.0
+    # 每打包帧实际要覆盖几个事件窗：衡量真值时间精度的关键量
+    windows_per_frame = n_windows / n_pack_total if n_pack_total else 0.0
+    wus = window_us or 33000
 
     parts = "；".join(
-        "%s: ceil(%d×%.2f)=%d" % (s, v["n_unique_rgb"], ratio, v["n_pack"])
+        "%s: ceil(%d×%.2f)=%d" % (s, v["n_candidates"], ratio, v["n_pack"])
         for s, v in per_seq.items()) or "（无可用序列）"
-    formula = (
+    head = (
+        "打包单位：去重 RGB 画面（rgb）；左 DVS 面板以 RGB 曝光时刻为中心积分，"
+        "真值时间精度受 RGB 帧率限制\n"
         "打包帧数 = Σ 每序列 clamp(ceil(该序列不同 RGB 帧数 × 比例), 下限, 上限)\n"
-        "  比例 ratio = %.2f，下限 min_frames = %d，上限 max_frames = %d\n"
-        "  逐序列：%s\n"
-        "  合计 n_pack = %d\n"
-        "\n"
-        "基础量（全部从 manifests 实测读出，不是估算）：\n"
-        "  完整视频帧数 n_video_frames = %d（时长 %.3f s，平均 %.4f fps）\n"
-        "  有效事件窗   n_windows      = %d（窗口 %d µs，等效 %.2f fps）\n"
-        "  去重后不同画面 n_unique_rgb = %d（同一 RGB 帧被约 %.2f 个事件窗复用）\n"
-        "\n"
-        "全量真值口径（ratio=1.0）：\n"
-        "  打包全部 %d 张不同画面 → CVAT 建任务时把 Task mode 设为 Interpolation，\n"
-        "  用 Track 模式标关键帧，CVAT 自动插值补全每一帧 → 导出后 convert 把标注\n"
-        "  按 rgb_frame_index 扩散到全部 %d 个事件窗，得到全量真值。"
-        % (ratio, min_frames, max_frames, parts, n_pack_total,
+        if unit == "rgb" else
+        "打包单位：DVS 事件窗（window）；左侧直接取该窗自己的 ev_frames，"
+        "右侧 RGB 仅作对照，真值时间精度 = 抽窗间隔 × 窗长\n"
+        "抽窗间隔 window_stride = %d（每 %d 个事件窗抽一张画布）\n"
+        "打包帧数 = Σ 每序列 clamp(ceil(ceil(有效事件窗数 / stride) × 比例), 下限, 上限)\n"
+        % (stride, stride))
+    if unit == "rgb":
+        tail = (
+            "全量真值口径（ratio=1.0）：\n"
+            "  打包全部 %d 张不同画面 → CVAT 建任务时把 Task mode 设为 Interpolation，\n"
+            "  用 Track 模式标关键帧，CVAT 自动插值补全每一帧 → 导出后 convert 把标注\n"
+            "  按 rgb_frame_index 扩散到全部 %d 个事件窗，得到全量真值。\n"
+            "  注意：约 %.2f 个事件窗共用一张图的标注，高速目标会滞后/错位。"
+            % (n_unique_rgb, n_windows, windows_per_frame))
+    else:
+        tail = (
+            "全量真值口径（ratio=1.0）：\n"
+            "  打包 %d 张画布（每窗一张，间隔 %d）→ CVAT Track 插值 → 导出后\n"
+            "  convert 用 window_group 把锚点窗的标注广播到它负责的连续事件窗，\n"
+            "  仍覆盖全部 %d 个事件窗；每帧覆盖 %.2f 个窗，精度 = %.1f ms。"
+            % (n_pack_total, stride, n_windows, windows_per_frame,
+               windows_per_frame * wus / 1000.0))
+    formula = (
+        head
+        + "  比例 ratio = %.2f，下限 min_frames = %d，上限 max_frames = %d\n"
+          "  逐序列：%s\n"
+          "  合计 n_pack = %d（候选 n_candidates = %d）\n"
+          "\n"
+          "基础量（全部从 manifests 实测读出，不是估算）：\n"
+          "  完整视频帧数 n_video_frames = %d（时长 %.3f s，平均 %.4f fps）\n"
+          "  有效事件窗   n_windows      = %d（窗口 %d µs，等效 %.2f fps）\n"
+          "  去重后不同画面 n_unique_rgb = %d（同一 RGB 帧被约 %.2f 个事件窗复用）\n"
+          "  每打包帧覆盖事件窗        = %.2f 窗/帧\n"
+          "\n"
+        % (ratio, min_frames, max_frames, parts, n_pack_total, n_candidates,
            n_video_frames, duration_s, fps,
-           n_windows, window_us or 33000, 1e6 / (window_us or 33000),
-           n_unique_rgb, reuse, n_unique_rgb, n_windows)
+           n_windows, wus, 1e6 / wus, n_unique_rgb, reuse, windows_per_frame)
+        + tail
     )
     return {
         "n_video_frames": n_video_frames,
         "n_windows": n_windows,
         "n_unique_rgb": n_unique_rgb,
+        "n_candidates": n_candidates,
         "n_pack": n_pack_total,
         "duration_s": round(duration_s, 6),
         "fps": fps,
-        "window_us": window_us or 33000,
+        "window_us": wus,
         "reuse_ratio": round(reuse, 4),
+        "windows_per_frame": round(windows_per_frame, 4),
+        "pack_unit": unit,
+        "window_stride": stride,
         "ratio": ratio,
         "min_frames": min_frames,
         "max_frames": max_frames,
@@ -566,12 +666,14 @@ def _pack_readme(plan: dict, layout: str) -> str:
         "5. 执行：\n"
         "     python cvat_sync.py convert --dataset <数据集> \\\n"
         "         --tasks <任务输出目录> --export <导出的 zip/xml>\n"
-        "   convert 会解析 Track，并把标注按 rgb_frame_index 扩散到全部 %d 个\n"
+        "   convert 会解析 Track，并把标注按 window_group 扩散到全部 %d 个\n"
         "   事件窗，输出 annotations/<seq>.json（DVS 坐标）与\n"
         "   annotations/rgb/<seq>.json（RGB 原生坐标）两份全量真值。\n\n"
         "说明：CVAT 若只导出关键帧（未展开插值帧），convert 会自动做一层线性\n"
-        "兜底插值，保证每张图都有标注。\n"
-        % (plan.get("n_frames_actual") or plan["n_pack"], plan["n_windows"])
+        "兜底插值，保证每张图都有标注。\n\n"
+        "打包单位：%s\n"
+        % (plan.get("n_frames_actual") or plan["n_pack"], plan["n_windows"],
+           plan["formula"].splitlines()[0])
     )
 
 
@@ -735,7 +837,9 @@ def pack_ds(dataset: Path, out: Path, seqs, per_seq=None, *,
             auto_frames: bool = True,
             task_name: str = None,
             group_size: int = DEFAULT_GROUP_SIZE,
-            min_tail: int = DEFAULT_MIN_TAIL):
+            min_tail: int = DEFAULT_MIN_TAIL,
+            pack_unit: str = DEFAULT_PACK_UNIT,
+            window_stride: int = DEFAULT_WINDOW_STRIDE):
     """把数据集里的 DS 序列合成 CVAT 任务（images 任务）。
 
     **任务名 / zip 名 = 原序列（视频）文件名**：WebUI 按单序列打包时显式传
@@ -749,9 +853,14 @@ def pack_ds(dataset: Path, out: Path, seqs, per_seq=None, *,
       分段**不丢数据**：所有 RGB 画面仍被打包（分到不同段），window_group
       扩散后仍覆盖全部事件窗，全量真值不打折。
     * 每个素材帧 = 左右并排等大的画布（**左 DVS / 右 RGB**，各 1280x720）。
+    * `pack_unit="rgb"`（默认）：候选 = 去重 RGB 画面，左面板以 RGB 曝光时刻
+      为中心积分；`pack_unit="window"`：候选 = 每个事件窗，左面板直接取该窗
+      的 ev_frames，右侧 RGB 仅作对照，`window_stride` 可每 N 窗抽一张。
     * 图片名带全局序号前缀，保证 CVAT 的帧序 = 时间序（Track 插值的前提）。
-    * mapping.csv 里带 `window_group`：该 RGB 帧对应的**全部事件窗**，
-      convert 靠它把标注扩散成全量真值。
+    * mapping.csv 里带 `window_group`：rgb 单位下是该 RGB 帧对应的**全部事件窗**；
+      window 单位下是锚点窗负责的**连续事件窗**（stride=1 时退化为单窗）。
+      convert 靠它把标注扩散成全量真值；`window_group_times` 给出每窗各自
+      的 RGB 曝光时刻，避免广播后时间字段被锚点覆盖。
     """
     dataset = Path(dataset)
     rgb_root = dataset / "rgb_frames"
@@ -762,7 +871,10 @@ def pack_ds(dataset: Path, out: Path, seqs, per_seq=None, *,
     if not seqs:
         raise SystemExit(f"{dataset} 里没有可用序列")
 
-    plan = compute_pack_plan(dataset, seqs, ratio, max_frames, min_frames)
+    plan = compute_pack_plan(dataset, seqs, ratio, max_frames, min_frames,
+                             pack_unit=pack_unit, window_stride=window_stride)
+    unit = plan["pack_unit"]
+    stride = plan["window_stride"]
     plan["layout"] = layout
     plan["auto_frames"] = bool(auto_frames)
     plan["manual_per_seq"] = None if auto_frames else int(per_seq or 0)
@@ -787,6 +899,7 @@ def pack_ds(dataset: Path, out: Path, seqs, per_seq=None, *,
         win_us = int(man["window_us"])
         frames = man["frames"]
 
+        frames = sorted(frames, key=lambda f: int(f["id"]))
         win_index = sorted((int(f["window_start_us"]), int(f["id"])) for f in frames)
         by_rgb = {}
         rgb_group = {}
@@ -794,11 +907,24 @@ def pack_ds(dataset: Path, out: Path, seqs, per_seq=None, *,
             ri = int(fr["rgb_frame_index"])
             by_rgb.setdefault(ri, fr)
             rgb_group.setdefault(ri, []).append(f"{seq}_{int(fr['id']):06d}")
-        cand = sorted(by_rgb.values(), key=lambda f: int(f["rgb_time_us"]))
+
+        if unit == "window":
+            # 一个事件窗 = 一张画布；抽窗间隔在「窗序号」网格上取样
+            cand = frames
+            grid = list(range(0, len(cand), stride))
+        else:
+            cand = sorted(by_rgb.values(), key=lambda f: int(f["rgb_time_us"]))
+            grid = list(range(len(cand)))
 
         n_want = (plan["per_seq"][seq]["n_pack"] if auto_frames
                   else int(per_seq or 0))
-        pick = uniform_pick(len(cand), n_want)
+        # 在候选网格上均匀取样；rgb / stride=1 时与旧的 uniform_pick 完全一致
+        pick = [grid[i] for i in uniform_pick(len(grid), n_want)]
+        # 每个锚点负责到「下一个锚点」之前的连续事件窗（跨段也不断），
+        # 保证 window_stride>1 时广播后仍覆盖全部事件窗
+        next_anchor = {}
+        for _j, _i in enumerate(pick):
+            next_anchor[_i] = pick[_j + 1] if _j + 1 < len(pick) else len(cand)
 
         # 按连续时间柔性分段：每段最多 gs 帧，过小尾段并入上一段
         gs = int(group_size or 0)
@@ -837,8 +963,13 @@ def pack_ds(dataset: Path, out: Path, seqs, per_seq=None, *,
                                       borderMode=cv2.BORDER_CONSTANT,
                                       borderValue=(0, 0, 0))
                 comp = _ensure_size(comp)
-                panel = event_panel_at(dataset, seq, t_rgb, win_us // 2, win_us,
-                                       win_index)
+                if unit == "window":
+                    # 该事件窗自己的事件帧：严格 [窗起, 窗末) 的事件，不借邻窗、
+                    # 不以 RGB 曝光时刻为中心，拖影被限制在一个窗长内
+                    panel = event_panel_from_png(dataset, seq, wid)
+                else:
+                    panel = event_panel_at(dataset, seq, t_rgb, win_us // 2,
+                                           win_us, win_index)
                 panel = _ensure_size(panel)
                 # panel 为 None 时 _ensure_size 会造一张深灰底，左右依然等大
 
@@ -853,7 +984,8 @@ def pack_ds(dataset: Path, out: Path, seqs, per_seq=None, *,
                     main_img, canvas_w = comp, DVS_W
 
                 ri = int(fr["rgb_frame_index"])
-                name = f"{gidx:06d}__{seq}__{ri:06d}.jpg"
+                name = (f"{gidx:06d}__{seq}__w{wid:06d}.jpg" if unit == "window"
+                        else f"{gidx:06d}__{seq}__{ri:06d}.jpg")
                 imwrite_unicode(work / "images" / name, main_img,
                                 [cv2.IMWRITE_JPEG_QUALITY, 92])
 
@@ -863,12 +995,26 @@ def pack_ds(dataset: Path, out: Path, seqs, per_seq=None, *,
                     d.mkdir(parents=True, exist_ok=True)
                     imwrite_unicode(d / f"{stem}_dvs.png", panel)
 
-                home = min(frames, key=lambda f: abs(
-                    int(f["window_start_us"]) + win_us // 2 - t_rgb))
-                rows.append([name, seq, ri, t_rgb, wid, int(home["id"]),
-                             f"{seq}_{int(home['id']):06d}", gidx, layout,
-                             DVS_W, canvas_w, "|".join(rgb_group[ri]),
-                             len(cand), n_want])
+                if unit == "window":
+                    # 锚点窗 -> 负责的连续事件窗（stride=1 时就是自己）
+                    k_end = next_anchor[i]
+                    group = [f"{seq}_{int(cand[k]['id']):06d}"
+                             for k in range(i, k_end)]
+                    times = [str(int(cand[k]["rgb_time_us"]))
+                             for k in range(i, k_end)]
+                    home_id, fid = wid, f"{seq}_{wid:06d}"
+                    group_str, times_str = "|".join(group), "|".join(times)
+                else:
+                    home = min(frames, key=lambda f: abs(
+                        int(f["window_start_us"]) + win_us // 2 - t_rgb))
+                    home_id = int(home["id"])
+                    fid = f"{seq}_{home_id:06d}"
+                    group_str, times_str = "|".join(rgb_group[ri]), ""
+                rows.append([name, seq, ri, t_rgb, wid, home_id,
+                             fid, gidx, layout,
+                             DVS_W, canvas_w, group_str,
+                             len(cand), n_want,
+                             task_name_i, unit, times_str])
                 gidx += 1
                 if len(rows) % 100 == 0:
                     print(f"[pack] {task_name_i}: 已生成 {len(rows)} 帧…", flush=True)
@@ -878,9 +1024,10 @@ def pack_ds(dataset: Path, out: Path, seqs, per_seq=None, *,
                 w.writerow(["image_name", "seq", "rgb_frame_index", "rgb_time_us",
                             "window_id", "home_window_id", "frame_id", "global_frame",
                             "layout", "dvs_width", "canvas_width", "window_group",
-                            "n_unique_rgb", "n_pack_seq", "task_name"])
+                            "n_unique_rgb", "n_pack_seq", "task_name",
+                            "pack_unit", "window_group_times"])
                 for r in rows:
-                    w.writerow(list(r) + [task_name_i])
+                    w.writerow(r)
 
             plan_i = dict(plan)
             plan_i["task_name"] = task_name_i
@@ -1045,7 +1192,9 @@ def convert(dataset: Path, tasks: Path, export: Path, out: Path,
     * `read_cvat_xml()` 解析普通 shape 与 CVAT Track 的逐帧 shape。
     * 并排布局的导出坐标用 `normalize_shapes_x()` 归一回 DVS 网格。
     * 全量真值（full_gt=True）：把每张图的标注按 mapping.csv 的 `window_group`
-      扩散到**复用同一张 RGB 的全部事件窗**，并显式覆盖所有帧。
+      扩散到**复用同一张 RGB 的全部事件窗**（rgb 打包单位），或扩散到锚点窗
+      负责的连续事件窗（window 打包单位 + 抽窗间隔），并显式覆盖所有帧。
+      stride=1 时 `window_group` 只有一个窗，相当于不做广播但仍是全量真值。
     * CVAT 只导出关键帧时，`interpolate_frame_shapes()` 做线性兜底插值。
     * DS 序列：回填 annotations/<seq>.json（DVS 网格）+ annotations/rgb/
       <seq>.json（RGB 原生）；汇总 out/dvs.json 与 out/rgb.json。
@@ -1123,11 +1272,17 @@ def convert(dataset: Path, tasks: Path, export: Path, out: Path,
                 targets = [x for x in row["window_group"].split("|") if x]
             else:
                 targets = [fid]
-            for tf in targets:
+            # window 打包单位下，每个目标窗有各自的 RGB 曝光时刻；广播时不能
+            # 让锚点的时间覆盖掉被扩散窗自己的时间（旧 mapping.csv 无此列）
+            times = ([x for x in (row.get("window_group_times") or "").split("|") if x]
+                     if row.get("pack_unit") == "window" else [])
+            for j, tf in enumerate(targets):
                 bucket = grouped.setdefault(seq, {}).setdefault(tf, [])
                 bucket.extend(shapes)
                 scope.setdefault(seq, set()).add(tf)
-                if row.get("rgb_time_us"):
+                if j < len(times) and re.fullmatch(r"-?\d+", times[j]):
+                    t_by_frame[tf] = int(times[j])
+                elif row.get("rgb_time_us"):
                     t_by_frame[tf] = int(row["rgb_time_us"])
 
     out.mkdir(parents=True, exist_ok=True)
@@ -1328,7 +1483,145 @@ def selftest():
     selftest_segment()
     selftest_flex_segment()
     selftest_export_no_image()
+    selftest_window_unit()
     print("selftest OK")
+
+
+def selftest_window_unit():
+    """window 打包单位自检：一窗一张、真值精度 = 窗长；stride 广播仍覆盖全部窗。
+
+    模拟 5 ms 窗 + 约 10 fps RGB：12 个事件窗只复用 3 张 RGB 画面
+    （复用比 4 窗/帧）。验证：
+      * rgb 单位仍只打 3 帧（旧行为不回归）；
+      * window 单位 stride=1 打 12 帧，window_group 退化为单窗；
+      * window 单位 stride=2 打 6 帧，锚点广播后仍覆盖 12 个事件窗；
+      * event_panel_from_png 能读真实的 16 位 (2H,W) 事件帧 PNG；
+      * convert 回填后每个窗有自己的 rgb_time_us（不被锚点覆盖）。
+    """
+    import tempfile
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        seq = "SEQ_FPV"
+        ds = td / "ds_win"
+        n = 12
+        for d in (f"rgb_frames/{seq}", "manifests", f"calibration/{seq}",
+                  f"ev_frames/{seq}", "annotations"):
+            (ds / d).mkdir(parents=True, exist_ok=True)
+        (ds / "calibration" / seq / "extrinsics_dvs_rgb.yaml").write_text(
+            "dvs_to_rgb:\n  matrix:\n    - [1, 0, 0]\n    - [0, 1, 0]\n"
+            "dvs_image_size: [1280, 720]\nrgb_image_size: [1280, 720]\n",
+            encoding="utf8")
+        # 每个 RGB 画面被连续 4 个事件窗复用
+        frames = [{"id": i, "window_start_us": i * 5000,
+                   "rgb_frame_index": i // 4,
+                   "rgb_time_us": i * 5000 + 4000}
+                  for i in range(n)]
+        (ds / "manifests" / f"{seq}.json").write_text(json.dumps({
+            "window_us": 5000, "fps": 10.0, "n_video_frames": 3,
+            "video_duration_us": 60000, "n_valid_windows": n,
+            "frames": frames,
+        }), encoding="utf8")
+        (ds / "annotations" / f"{seq}.json").write_text(json.dumps({
+            "sequence_id": seq,
+            "frames": [{"frame_id": f"{seq}_{i:06d}", "annotations": []}
+                       for i in range(n)],
+        }), encoding="utf8")
+        for i in range(n):
+            (ds / "rgb_frames" / seq / f"{i:06d}_rgb.jpg").write_bytes(b"x")
+
+        # 真实 16 位 (2H,W) 事件帧 -> 极性着色
+        stack = np.zeros((2 * DVS_H, DVS_W), np.uint16)
+        stack[100, 200] = 3                 # OFF
+        stack[DVS_H + 100, 201] = 5        # ON
+        ok, buf = cv2.imencode(".png", stack)
+        assert ok
+        (ds / "ev_frames" / seq / "000000_evframe.png").write_bytes(buf.tobytes())
+        panel = event_panel_from_png(ds, seq, 0)
+        assert panel is not None and panel.shape == (DVS_H, DVS_W, 3), \
+            None if panel is None else panel.shape
+
+        # --- 计划层面 ---
+        p_rgb = compute_pack_plan(ds, [seq])
+        p_win = compute_pack_plan(ds, [seq], pack_unit="window")
+        p_st2 = compute_pack_plan(ds, [seq], pack_unit="window", window_stride=2)
+        assert p_rgb["n_pack"] == 3, p_rgb
+        assert p_win["n_pack"] == n and p_win["windows_per_frame"] == 1.0, p_win
+        assert p_st2["n_pack"] == 6 and p_st2["windows_per_frame"] == 2.0, p_st2
+        assert p_win["pack_unit"] == "window" and p_win["window_stride"] == 1
+
+        mod = sys.modules[__name__]
+        img = np.zeros((DVS_H, DVS_W, 3), np.uint8)
+        ctx = (mock.patch.object(mod, "imread_unicode", return_value=img),
+               mock.patch.object(mod, "event_panel_at", return_value=img),
+               mock.patch.object(mod, "event_panel_from_png", return_value=img),
+               mock.patch.object(mod, "imwrite_unicode", return_value=None),
+               mock.patch("cv2.warpAffine",
+                          lambda src, M, size, **kw: src, create=True),
+               mock.patch("cv2.line", lambda *a, **kw: None, create=True))
+
+        def read_rows(out):
+            rows = []
+            for mp in sorted(out.rglob("mapping.csv")):
+                with open(mp, encoding="utf8") as f:
+                    rows += list(csv.DictReader(f))
+            return rows
+
+        all_fids = [f"{seq}_{i:06d}" for i in range(n)]
+        for stride, expect in ((1, n), (2, 6)):
+            out = td / f"tasks_w{stride}"
+            out.mkdir()
+            with ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5]:
+                pack_ds(ds, out, [seq], task_name=seq, pack_unit="window",
+                        window_stride=stride, group_size=5, min_tail=0)
+            rows = read_rows(out)
+            assert len(rows) == expect, (stride, len(rows))
+            assert all(r["pack_unit"] == "window" for r in rows)
+            assert [int(r["global_frame"]) for r in rows] == list(range(expect))
+            covered = set()
+            for r in rows:
+                grp = [x for x in r["window_group"].split("|") if x]
+                tms = [x for x in r["window_group_times"].split("|") if x]
+                assert len(grp) == len(tms) == stride
+                assert r["frame_id"] == grp[0]
+                assert r["home_window_id"] == r["window_id"]
+                covered.update(grp)
+            assert covered == set(all_fids), (stride, sorted(covered))
+            if stride == 1:
+                assert all(r["window_group"] == r["frame_id"] for r in rows)
+            else:
+                # 广播出去的窗，时间必须是它自己的 RGB 曝光时刻
+                rows_by_gidx = {int(r["global_frame"]): r for r in rows}
+                for r in rows_by_gidx.values():
+                    grp = [x for x in r["window_group"].split("|") if x]
+                    tms = [x for x in r["window_group_times"].split("|") if x]
+                    for fid, t in zip(grp, tms):
+                        assert int(t) == frames[int(fid[-6:])]["rgb_time_us"]
+
+                # --- convert 往返：6 张画布的标注广播到 12 个事件窗 ---
+                xml = ['<?xml version="1.0" encoding="utf-8"?>',
+                       '<annotations><version>1.1</version><meta/>']
+                for r in rows:
+                    xml.append(
+                        '<image id="%s" name="%s" width="%d" height="720">'
+                        '<box label="drone" occluded="0" xtl="100" ytl="100"'
+                        ' xbr="120" ybr="120" z_order="0"/></image>'
+                        % (r["global_frame"], r["image_name"], 2 * DVS_W))
+                xml.append('</annotations>')
+                xp = td / "export_w2.xml"
+                xp.write_text("\n".join(xml), encoding="utf8")
+                convert(ds, out, xp, td / "out_w2", full_gt=True,
+                        interpolate=False)
+                agg = json.loads((td / "out_w2" / "dvs.json").read_text(encoding="utf8"))
+                cov = agg["coverage"][seq]
+                assert cov == {"labeled": n, "total": n}, cov
+                fs = agg["sequences"][seq]["frames"]
+                assert len(fs) == n
+                for fr in fs:
+                    assert len(fr["annotations"]) == 1, fr
+                    assert fr["rgb_time_us"] == frames[int(fr["frame_id"][-6:])]["rgb_time_us"]
+
+    print("[ok] selftest_window_unit", flush=True)
 
 
 def selftest_pack_name():
@@ -1756,6 +2049,15 @@ def main():
     p.add_argument("--min-tail", type=int, default=DEFAULT_MIN_TAIL,
                    help="尾段小于该帧数就并入上一段（默认 %d，可避免 1 帧的"
                         "孤立任务包；0 = 关闭柔性分段）" % DEFAULT_MIN_TAIL)
+    p.add_argument("--pack-unit", choices=list(VALID_PACK_UNITS),
+                   default=DEFAULT_PACK_UNIT,
+                   help="打包单位：rgb=去重 RGB 画面（默认，旧行为）；"
+                        "window=每个 DVS 事件窗一张，左侧取该窗自己的事件帧，"
+                        "真值时间精度 = 窗长，适合高速目标")
+    p.add_argument("--window-stride", type=int, default=DEFAULT_WINDOW_STRIDE,
+                   help="仅 window 单位有效：每 N 个事件窗抽一张画布（默认 1，"
+                        "即每窗都打包）；抽中的窗广播覆盖到下一个锚点之前，"
+                        "仍覆盖全部事件窗，真值精度 = N × 窗长")
     p.add_argument("--fred-root", type=Path, default=Path("./FRED"))
     p.add_argument("--fred-seq", default="110", help="FRED 段号；空字符串则跳过")
     p.add_argument("--fred-frames", type=int, default=400)
@@ -1785,7 +2087,8 @@ def main():
                         min_frames=a.min_frames, layout=a.layout,
                         auto_frames=not a.no_auto_frames,
                         task_name=a.task_name, group_size=a.group_size,
-                        min_tail=a.min_tail)
+                        min_tail=a.min_tail, pack_unit=a.pack_unit,
+                        window_stride=a.window_stride)
         if a.fred_seq:
             tasks += pack_fred(a.fred_root, a.out, a.fred_seq, a.fred_frames,
                                a.fred_runs)

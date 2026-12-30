@@ -48,9 +48,16 @@ python webui/selftest.py
    不用在 `run-<时间戳>` 里翻；重跑同一段直接复用已有结果。
 5. **看结果**：选数据集 → 选序列 → 选窗口。
 6. **打包 CVAT 任务**（可选）：左栏「CVAT 任务打包」→ 选数据集 → 选一条序列 →
-   设「每组帧数」（默认 100，长序列按连续时间切段）→ 打包 →
+   设「每组帧数」（默认 100，长序列按连续时间切段）与「打包单位」→ 打包 →
    下载 `<序列名>.zip`（分段时是 `<序列名>_p01/_p02...`）→
    传到 CVAT 建图片任务（**左 DVS / 右 RGB** 并排图，**在左侧 DVS 上标注**）。
+   - **打包单位 `rgb`**（默认）：候选 = 去重 RGB 画面，左面板以 RGB 曝光时刻为中心
+     重新积分。窗口切细不增加可标注画面，真值精度受 RGB 帧率限制。
+   - **打包单位 `window`**：候选 = 每个 DVS 事件窗，左面板直接读该窗落盘的
+     `ev_frames/<seq>/<id>_evframe.png`，右侧 RGB 只作对照；标注与窗一一对应，
+     真值精度 = 窗长。配合「抽窗间隔（每 N 窗）」可每 N 窗抽一张，锚点广播
+     覆盖到下一个锚点前，仍覆盖全部窗，精度 = N × 窗长。
+   - 帧数计算面板实时给出候选数、打包帧数、每帧覆盖窗数、真值精度(ms)与分段数。
 
 ## 自动补全页（`/autofill.html`）
 
@@ -65,9 +72,11 @@ python webui/selftest.py
   「用全部上传导出」目录模式），或用「浏览…」挑服务器上已有的 zip / xml / 目录。
 - **目录浏览**：`GET /api/browse` 只列目录项和文件大小/时间，不读文件内容，
   且严格限制在 `data_root` / `out_root` / `uploads` 三个根之内。
-- **标注源密度诊断**：显示事件窗数、去重 RGB 画面数、复用比。
-  复用比 = 事件窗数 / 可标注画面数；比值越大，说明补全越是把同一组框复制给多个窗，
-  真值时间精度越受 RGB 帧率限制（高速目标要改用「以 DVS 事件窗为单位」打包）。
+- **标注源密度诊断**：先由 `GET /api/tasks-info` 扫任务目录的 `mapping.csv` /
+  `plan.json` 识别实际打包单位与抽窗间隔，再用对应口径的 `/api/pack-plan`
+  显示事件窗数、去重 RGB 画面数、每帧覆盖窗数与真值精度(ms)。
+  每帧覆盖窗数越大于 1，说明补全越是把同一组框复制给多个窗；
+  按 `window` 单位且间隔 1 打包时为 1.00 窗/帧，精度 = 窗长。
 - 后端就是子进程调用 `cvat_sync.py convert`，与命令行完全同一份代码、同一份口径；
   复用 `/api/job` 的任务/日志机制，完成后读 `dvs.json` 的 `coverage` 展示结果。
 
@@ -110,8 +119,9 @@ python webui/selftest.py
 | GET  | `/api/seq?dir=&seq=` | 读 `manifests/<seq>.json` |
 | GET  | `/api/img?dir=&seq=&id=&kind=` | 图片：`rgb` / `ev_raw` / `ev_preview` |
 | GET  | `/api/events?dir=&seq=&id=` | 某窗的事件流（npz） |
-| GET  | `/api/pack-plan?dir=&...` | 打包帧数计算，补全页用来算标注源密度 / 复用比 |
+| GET  | `/api/pack-plan?dir=&unit=&stride=&...` | 打包帧数计算（`rgb` / `window` 两种单位），补全页用来算标注源密度 |
 | GET  | `/api/browse?path=&only=` | 浏览允许根目录下的目录与文件（选输出目录 / 导出文件） |
+| GET  | `/api/tasks-info?dir=` | 扫任务目录的 `mapping.csv` / `plan.json`，回报实际打包单位、抽窗间隔、画布数与覆盖窗数 |
 | GET  | `/api/exports` | 列出浏览器上传到 `uploads/` 的 CVAT 导出 |
 | POST | `/api/upload-export?name=` | 上传 CVAT 导出 zip / xml（**原始字节，不是 JSON**） |
 | POST | `/api/autofill` | 发起自动补全（`cvat_sync.py convert`），返回 job id |

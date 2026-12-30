@@ -24,8 +24,11 @@ API:
     GET  /api/video?path=       mp4 视频流（支持 HTTP Range / 206，供弹窗预览）
     GET  /api/img?dir=&seq=&id=&kind=  取图片（rgb / ev_raw / ev_preview）
     GET  /api/events?dir=&seq=&id=     取某窗的事件流（npz）
-    GET  /api/pack-plan?dir=&ratio=&max=&min=   按完整视频真实帧数自动算打包帧数
-    POST /api/pack              打包 CVAT 任务（auto_frames / frame_ratio / layout）
+    GET  /api/pack-plan?dir=&ratio=&max=&min=&unit=&stride=
+                                                 按完整视频真实帧数自动算打包帧数
+    GET  /api/tasks-info?dir=                   扫任务目录的 mapping.csv，回报打包单位
+    POST /api/pack              打包 CVAT 任务（auto_frames / frame_ratio / layout /
+                                pack_unit=rgb|window / window_stride）
     GET  /api/browse?path=&filter=  浏览允许目录下的子目录/文件（给前端选文件、选输出目录）
     GET  /api/exports           列出浏览器上传上来的 CVAT 导出
     POST /api/upload-export     上传 CVAT 导出 zip/xml（原始字节，非 JSON）
@@ -34,6 +37,7 @@ API:
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import re
@@ -205,7 +209,7 @@ def start_pack_job(cfg: Dict) -> Dict:
     auto = bool(cfg.get("auto_frames", True))
     per_seq = cfg.get("per_seq")
     ratio = float(cfg.get("frame_ratio") or 1.0)
-    max_frames = int(cfg.get("max_frames") or 2000)
+    max_frames = int(cfg.get("max_frames") or 10000)
     min_frames = int(cfg.get("min_frames") or 1)
     # 每段（= 一个 CVAT 任务）的帧数上限。浏览器内存随任务总帧数增长，
     # 所以长序列按连续时间切成若干段；分段不丢数据（全量真值仍覆盖全部事件窗）。
@@ -214,6 +218,10 @@ def start_pack_job(cfg: Dict) -> Dict:
     min_tail = int(cfg.get("min_tail") if cfg.get("min_tail") is not None
                    else DEFAULT_MIN_TAIL)
     layout = (cfg.get("layout") or "side-by-side").strip()
+    # 打包单位：rgb=去重 RGB 画面（默认旧行为），window=每个 DVS 事件窗一张画布
+    from cvat_sync import normalize_pack_unit   # noqa: E402
+    pack_unit = normalize_pack_unit(cfg.get("pack_unit") or "rgb")
+    window_stride = max(1, int(cfg.get("window_stride") or 1))
 
     jid = new_job_id()
     cmd = [sys.executable, os.path.join(PIPELINE_DIR, "cvat_sync.py"),
@@ -224,6 +232,8 @@ def start_pack_job(cfg: Dict) -> Dict:
            "--group-size", str(group_size),
            "--min-tail", str(min_tail),
            "--layout", layout,
+           "--pack-unit", pack_unit,
+           "--window-stride", str(window_stride),
            "--fred-seq", ""]
     if seq:
         cmd += ["--seqs", seq, "--task-name", seq]
@@ -850,6 +860,60 @@ def list_datasets(root: str) -> List[Dict]:
     return out
 
 
+def scan_tasks_info(root: str) -> Dict:
+    """扫任务目录的 mapping.csv / plan.json，回报**实际**打包单位与覆盖情况。
+
+    自动补全页用它判断「这批导出是按 RGB 画面还是按 DVS 事件窗打包的」，
+    从而正确显示标注源密度。旧任务没有 pack_unit 列 -> 一律视为 rgb（旧行为）。
+    """
+    info = {"pack_unit": "rgb", "window_stride": 1, "n_tasks": 0,
+            "n_frames": 0, "n_covered_windows": 0, "n_seqs": 0,
+            "source": "mapping.csv"}
+    if not root or not os.path.isdir(root):
+        return info
+    units, strides, groups, seqs = set(), set(), set(), set()
+    n_frames, n_tasks = 0, 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        if "mapping.csv" not in filenames:
+            continue
+        n_tasks += 1
+        pp = os.path.join(dirpath, "plan.json")
+        if os.path.isfile(pp):
+            try:
+                with open(pp, encoding="utf-8") as f:
+                    pl = json.load(f)
+                if pl.get("pack_unit"):
+                    units.add(str(pl["pack_unit"]))
+                    strides.add(max(1, int(pl.get("window_stride") or 1)))
+            except (OSError, ValueError, TypeError):
+                pass
+        try:
+            with open(os.path.join(dirpath, "mapping.csv"),
+                      newline="", encoding="utf-8") as f:
+                rows = list(csv.DictReader(f))
+        except (OSError, UnicodeError):
+            continue
+        n_frames += len(rows)
+        for r in rows:
+            if r.get("seq"):
+                seqs.add(r["seq"])
+            if r.get("pack_unit"):
+                units.add(r["pack_unit"])
+            g = [x for x in (r.get("window_group") or "").split("|") if x]
+            if g:
+                groups.update(g)
+                if r.get("pack_unit") == "window":
+                    strides.add(len(g))
+    # 混合单位时以 window 为准（更安全：不会低估精度）
+    info["pack_unit"] = "window" if "window" in units else "rgb"
+    info["window_stride"] = max(strides) if strides else 1
+    info["n_tasks"] = n_tasks
+    info["n_frames"] = n_frames
+    info["n_covered_windows"] = len(groups)
+    info["n_seqs"] = len(seqs)
+    return info
+
+
 def safe_join(root: str, *parts: str) -> str:
     """把 parts 拼到 root 下，并确保结果没有跳出 root。"""
     root_real = os.path.realpath(root)
@@ -1025,8 +1089,10 @@ class Handler(BaseHTTPRequestHandler):
                 seq = one("seq", "")
                 plan = compute_pack_plan(d, [seq] if seq else None,
                                          float(one("ratio", "1")),
-                                         int(one("max", "2000")),
-                                         int(one("min", "1")))
+                                         int(one("max", "10000")),
+                                         int(one("min", "1")),
+                                         pack_unit=one("unit", "rgb"),
+                                         window_stride=int(one("stride", "1") or 1))
                 plan["layout"] = one("layout", "side-by-side")
                 gs = int(one("group", "0") or 0)
                 mt = int(one("tail", str(DEFAULT_MIN_TAIL)) or 0)
@@ -1040,6 +1106,8 @@ class Handler(BaseHTTPRequestHandler):
                 plan["segments"] = segs
                 plan["n_segments"] = len(segs) or 1
                 return self._json(plan)
+            if u.path == "/api/tasks-info":
+                return self._json(scan_tasks_info(one("dir", "")))
             if u.path == "/api/seq":
                 d, s = one("dir", ""), one("seq", "")
                 p = safe_join(d, "manifests", s + ".json")
