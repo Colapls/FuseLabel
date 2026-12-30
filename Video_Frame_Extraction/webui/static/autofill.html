@@ -185,13 +185,6 @@
           <input type="checkbox" id="optInterp" checked style="width:auto"> 关键帧兜底插值（CVAT 只导关键帧时线性补全）
         </label>
       </div>
-      <label for="anchorMode" style="margin-top:10px">补全方式（抽窗间隔 &gt; 1 时，中间窗怎么补）</label>
-      <select id="anchorMode">
-        <option value="auto">自动（推荐）：锚点间线性插值</option>
-        <option value="linear">锚点间线性插值</option>
-        <option value="copy">复制锚点框（旧行为）</option>
-      </select>
-      <p class="hint" id="anchorModeHint"></p>
       <button class="primary" id="startBtn" style="width:100%;margin-top:12px">开始自动补全</button>
       <div class="progress indet" id="fillProg" style="display:none"><i></i></div>
       <div class="status" id="fillStatus"></div>
@@ -209,7 +202,7 @@
         <li><b>合并分段导出</b>：把目录里多个导出 zip/xml 合成一份逐帧标注，按图片名对回 <span class="mono">mapping.csv</span> 的 <span class="mono">frame_id</span> / <span class="mono">global_frame</span>；这就是「10 组数据合成一个 json」那一步。</li>
         <li><b>坐标归一</b>：并排画布右半边画的框自动减 1280，回到 1280×720 的 DVS 网格；跨中线的无效框丢弃。</li>
         <li><b>时间插值</b>：CVAT 的 Track 模式已经把关键帧插成逐帧 shape；若导出只有关键帧，<span class="mono">interpolate_frame_shapes</span> 再按 <span class="mono">global_frame</span> 时间序、按任务段分组线性兜底。<span class="mono">outside="1"</span> 是硬边界，目标缺席的区间保持空标注，也不会跨段拖尾。</li>
-        <li><b>复用关系补全</b>：<span class="mono">mapping.csv</span> 的 <span class="mono">window_group</span> 记着每张图对应哪些事件窗。旧「去重 RGB 画面」口径是<b>复制</b>同一组框；按「DVS 事件窗」打包且间隔 &gt; 1 时，只标锚点窗，<b>自动</b>（④ 里可选）在相邻锚点之间按窗序号<b>线性插值</b>补出中间窗，形状布局一致才插值，缺席区间保守复制、不凭空造框。间隔 = 1 时退化为 1:1。</li>
+        <li><b>复用关系广播</b>：<span class="mono">mapping.csv</span> 的 <span class="mono">window_group</span> 记着每张图对应哪些事件窗，把该图的标注扩散过去，从而覆盖全部事件窗。<b>这一步是复制，不是插值</b>。按「DVS 事件窗」单位打包时每窗自己就是锚点（间隔 &gt; 1 时广播到下一个锚点之前），退化为一窗一标注。</li>
         <li><b>显式全量覆盖</b>：<span class="mono">full_gt</span> 把<b>每一个事件窗</b>都写成一条记录（含空标注帧、每窗自己的 <span class="mono">rgb_time_us</span> / <span class="mono">timestamp_us</span> / <span class="mono">n_events</span>），而不是只写画过框的帧；汇总里 <span class="mono">coverage = {labeled, total}</span>。</li>
         <li><b>双坐标输出</b>：DVS 网格坐标回填 <span class="mono">annotations/&lt;序列&gt;.json</span>，另用标定仿射换算写 <span class="mono">annotations/rgb/&lt;序列&gt;.json</span>，并汇总 <span class="mono">dvs.json</span> / <span class="mono">rgb.json</span>（带 coverage）。</li>
       </ol>
@@ -333,14 +326,6 @@ async function refreshDiag() {
       + '&stride=' + encodeURIComponent(ti.window_stride));
     const wpf = p.windows_per_frame || 1;
     const ms = wpf * p.window_us / 1000;
-    $('anchorModeHint').textContent = !ti.n_tasks
-      ? '选好任务目录后，这里会说明当前任务适用的补全方式。'
-      : (isWin && ti.window_stride > 1
-        ? `当前口径只标 ${fmt(p.n_pack)} 张锚点画布，自动会在相邻锚点之间线性插值，` +
-          `补出其余约 ${fmt(Math.max(0, p.n_windows - p.n_pack))} 个窗（不是复制同一组框）。`
-        : (isWin
-          ? '当前是 stride=1（一窗一张），补全不改变帧数，只做合并 / 坐标归一 / 显式全量覆盖。'
-          : '当前是旧「去重 RGB 画面」口径：按 window_group 广播（复制），不是插值。'));
     const lines = [
       `事件窗      ${fmt(p.n_windows)} 个 · ${p.window_us/1000} ms/窗`,
       `去重 RGB    ${fmt(p.n_unique_rgb)} 张画面`,
@@ -494,7 +479,6 @@ $('startBtn').onclick = async () => {
     out: $('outDir').value.trim(),
     full_gt: $('optFullGt').checked,
     interpolate: $('optInterp').checked,
-    anchor_interp: $('anchorMode').value,
   };
   const btn = $('startBtn'); btn.disabled = true;
   setProgress('正在启动补全…', true);

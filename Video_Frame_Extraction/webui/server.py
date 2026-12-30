@@ -459,10 +459,6 @@ def start_autofill_job(cfg: Dict) -> Dict:
         cmd.append("--no-full-gt")
     if not bool(cfg.get("interpolate", True)):
         cmd.append("--no-interpolate")
-    mode = str(cfg.get("anchor_interp") or "auto")
-    if mode not in ("auto", "linear", "copy"):
-        raise ValueError(f"补全方式不支持：{mode}")
-    cmd += ["--anchor-interp", mode]
 
     jid = new_job_id()
     job = {"id": jid, "state": "running", "cmd": cmd, "out_dir": out,

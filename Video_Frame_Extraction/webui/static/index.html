@@ -607,7 +607,7 @@ async function refreshPackPlan() {
   $('packStride').disabled = unit !== 'window';
   $('packUnitHint').textContent = unit === 'window'
     ? (stride > 1
-        ? `每 ${stride} 个事件窗抽一张；只标锚点，自动补全页默认在相邻锚点间线性插值补出中间窗，仍覆盖全部窗（精度 ≈ ${stride} × 窗长）。`
+        ? `每 ${stride} 个事件窗抽一张；锚点标注广播覆盖到下一个锚点前，精度 = ${stride} × 窗长，仍覆盖全部窗。`
         : '每个事件窗一张画布，左侧是该窗自己的事件帧，真值时间精度 = 窗长；右侧 RGB 仅作对照。')
     : '按去重 RGB 画面打包；窗口切细不会增加可标注画面，真值精度受 RGB 帧率限制。';
   box.textContent = '正在按完整视频帧数计算…';
