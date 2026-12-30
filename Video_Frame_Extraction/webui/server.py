@@ -28,7 +28,7 @@ API:
                                                  按完整视频真实帧数自动算打包帧数
     GET  /api/tasks-info?dir=                   扫任务目录的 mapping.csv，回报打包单位
     POST /api/pack              打包 CVAT 任务（auto_frames / frame_ratio / layout /
-                                pack_unit=rgb|window / window_stride）
+                                pack_unit=rgb|window（默认 window） / window_stride）
     GET  /api/browse?path=&filter=  浏览允许目录下的子目录/文件（给前端选文件、选输出目录）
     GET  /api/exports           列出浏览器上传上来的 CVAT 导出
     POST /api/upload-export     上传 CVAT 导出 zip/xml（原始字节，非 JSON）
@@ -218,9 +218,9 @@ def start_pack_job(cfg: Dict) -> Dict:
     min_tail = int(cfg.get("min_tail") if cfg.get("min_tail") is not None
                    else DEFAULT_MIN_TAIL)
     layout = (cfg.get("layout") or "side-by-side").strip()
-    # 打包单位：rgb=去重 RGB 画面（默认旧行为），window=每个 DVS 事件窗一张画布
+    # 打包单位：window = 每个 DVS 事件窗一张画布（默认），rgb = 去重 RGB 画面（旧口径）
     from cvat_sync import normalize_pack_unit   # noqa: E402
-    pack_unit = normalize_pack_unit(cfg.get("pack_unit") or "rgb")
+    pack_unit = normalize_pack_unit(cfg.get("pack_unit") or "window")
     window_stride = max(1, int(cfg.get("window_stride") or 1))
 
     jid = new_job_id()
@@ -1093,7 +1093,7 @@ class Handler(BaseHTTPRequestHandler):
                                          float(one("ratio", "1")),
                                          int(one("max", "10000")),
                                          int(one("min", "1")),
-                                         pack_unit=one("unit", "rgb"),
+                                         pack_unit=one("unit", "window"),
                                          window_stride=int(one("stride", "1") or 1))
                 plan["layout"] = one("layout", "side-by-side")
                 gs = int(one("group", "0") or 0)

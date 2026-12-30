@@ -267,10 +267,10 @@
           <input type="number" id="packTail" value="10" min="0" step="1"></div>
 
         <div class="f span4">
-          <label for="packUnit" title="rgb=一张去重 RGB 画面；window=一个 DVS 事件窗（左侧取该窗自己的事件帧）">打包单位</label>
+          <label for="packUnit" title="window（默认）=一个 DVS 事件窗，左侧取该窗自己的事件帧；rgb=一张去重 RGB 画面（旧口径）">打包单位</label>
           <select id="packUnit">
-            <option value="rgb">去重 RGB 画面（默认 / 旧行为）</option>
-            <option value="window">DVS 事件窗（每窗一张，精度=窗长）</option>
+            <option value="window">DVS 事件窗（默认 / 每窗一张）</option>
+            <option value="rgb">去重 RGB 画面（旧口径，不推荐）</option>
           </select></div>
         <div class="f"><label for="packStride" title="仅「DVS 事件窗」单位有效：每 N 个窗抽一张画布，锚点广播覆盖到下一个锚点之前">抽窗间隔（每 N 窗）</label>
           <input type="number" id="packStride" value="1" min="1" step="1"></div>
@@ -609,7 +609,7 @@ async function refreshPackPlan() {
     ? (stride > 1
         ? `每 ${stride} 个事件窗抽一张；中间窗由锚点框复制填充，精度 = ${stride} × 窗长。⚠ 不推荐：拆多少个窗就标多少个（间隔 1）才能保证真值质量。`
         : '每个事件窗一张画布，左侧是该窗自己的事件帧，真值时间精度 = 窗长；右侧 RGB 仅作对照。')
-    : '按去重 RGB 画面打包；窗口切细不会增加可标注画面，真值精度受 RGB 帧率限制。';
+    : '旧口径：按去重 RGB 画面打包；窗口切细不会增加可标注画面，真值精度受 RGB 帧率限制。';
   box.textContent = '正在按完整视频帧数计算…';
   try {
     const p = await api('/api/pack-plan?dir=' + encodeURIComponent(dir)
@@ -647,7 +647,9 @@ async function refreshPackPlan() {
           + (segSizes ? `：${segSizes} 帧` : '') + '（浏览器内存可控）'
         : `分段：不分段（${fmt(p.n_pack)} 帧一个任务）`
           + (mt > 0 && gs > 0 && p.n_pack > gs ? `，尾段 < ${fmt(mt)} 帧已并入` : ''),
-      '全量真值：CVAT Track 插值 → convert 按 window_group 回填全部 ' + fmt(p.n_windows) + ' 个事件窗',
+      (isWin && p.window_stride === 1
+        ? '真值口径：一窗一张，拆多少个窗就标多少个；convert 只合并各段、不做插值补全'
+        : '全量真值：convert 按 window_group 回填全部 ' + fmt(p.n_windows) + ' 个事件窗（复制，不是插值）'),
       (p.ratio < 1
         ? `⚠️ 打包比例 ${p.ratio.toFixed(2)} < 1：抽样掉的画面其事件窗将无真值`
         : (p.n_pack < p.n_candidates
@@ -743,12 +745,15 @@ $('packBtn').onclick = async () => {
               `每个 zip 在 CVAT 里<b>各建一个图片任务</b>，帧数填该 zip 的帧数。` +
               `分段是为了控制浏览器内存，数据不丢。`
             : `CVAT 建「图片任务」上传 zip，帧数填 <b>${np}</b>；`) +
-          `高级配置把 <b>Task mode</b> 设为 <b>Interpolation</b>（有序序列），` +
-          `用 <b>Track</b> 模式标关键帧，CVAT 自动插值到全部帧。` +
-          `<b>只在左侧 DVS 上画框</b>，右侧 RGB 仅作对照。` +
+          ($('packUnit').value === 'window' && Math.max(1, +$('packStride').value || 1) === 1
+            ? `<b>一窗一张</b>：拆了多少个事件窗就标多少个，不靠 <b>Task mode</b> / <b>Track</b> 插值补帧。` +
+              `<b>只在左侧 DVS 上画框</b>，右侧 RGB 仅作对照。`
+            : `高级配置可把 <b>Task mode</b> 设为 <b>Interpolation</b>（有序序列），` +
+              `用 <b>Track</b> 模式辅助标注。<b>只在左侧 DVS 上画框</b>，右侧 RGB 仅作对照。`) +
           `导出 <span class="mono">CVAT for images 1.1</span> 后，把各段导出的 zip ` +
-          `放同一目录运行 <span class="mono">cvat_sync.py convert --export &lt;目录&gt;</span>，` +
-          `即得全部事件窗的全量真值。` +
+          `放同一目录运行 <span class="mono">cvat_sync.py convert --export &lt;目录&gt;</span>` +
+          `（或用顶栏「自动补全」网页操作），` +
+          `即得合并后的全部事件窗真值；<b>不做插值补全、不生成伪标注</b>。` +
           `</div>`;
       } else {
         setProgress('pack', '❌ 失败，看下面的日志', 100, false);

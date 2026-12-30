@@ -40,9 +40,9 @@ python webui/server.py --port 8091     # 打开 http://127.0.0.1:8091/
 python cvat_sync.py selftest
 python cvat_sync.py pack --dataset ../fgbg_dataset --out ../cvat_tasks \
                          --per-seq 10 --fred-seq 110 --fred-frames 240
-# 以 DVS 事件窗为单位打包（高速目标，真值时间精度 = 窗长）；--window-stride 每 N 窗抽一张
+# 默认就按 DVS 事件窗打包（一窗一张，真值时间精度 = 窗长）；--window-stride > 1 会复制标注，不推荐
 python cvat_sync.py pack --dataset ./output/<序列名> --out ./cvat_tasks \
-                         --seqs <序列名> --pack-unit window --window-stride 5
+                         --seqs <序列名> --pack-unit window --window-stride 1
 python cvat_sync.py convert --dataset ../fgbg_dataset --tasks ../cvat_tasks \
                              --export ~/Downloads/cvat_export.zip
 ```

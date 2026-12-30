@@ -30,11 +30,11 @@ CVAT 是给评测集做人工标注用的。这里只干两件事：
 左右两幅图说的是同一瞬间。
 
 **打包单位（pack_unit，2026-12-30）**：
-  * `rgb`（默认，旧行为）：一张画布 = 一张去重 RGB 画面，左侧 DVS 面板以
+  * `rgb`（旧口径，仅手动选择时使用）：一张画布 = 一张去重 RGB 画面，左侧 DVS 面板以
     T_rgb 为中心重新积分，右侧是配对 RGB。窗口切得再细（如 5 ms）也不会
     增加可标注画面，真值时间精度受 RGB 帧率限制（约 100 ms 级）。
     靠 `window_group` 把一张图的标注**广播**到复用同一 RGB 的全部事件窗。
-  * `window`：一张画布 = 一个 DVS 事件窗，左侧直接取该窗落盘的
+  * `window`（默认）：一张画布 = 一个 DVS 事件窗，左侧直接取该窗落盘的
     `ev_frames/<seq>/<id>_evframe.png`（OFF/ON 计数图着色），右侧仍是
     该窗因果配对的 RGB（**仅作对照**）。标注与事件窗一一对应，
     `window_group` 退化为单窗，真值时间精度 = 窗长（5 ms 时 200 等效 fps），
@@ -57,11 +57,11 @@ CVAT 的 `chunk_size` 是按**单帧面积**自动算的（2560x720 -> 每块 40
     去重后不同 RGB 帧数，按 `clamp(ceil(n_unique_rgb × ratio), min, max)` 自动算。
     ratio 默认 1.0 = 打包全部不同画面；计算过程写进 plan.json / tasks.csv，
     并在 WebUI 前端逐项展示。
-  * 全量模式配合 CVAT 的 **Track 插值**：建任务时把 Task mode 设为
-    Interpolation（有序图片序列），用 Track 在关键帧画框，CVAT 自动插值到全部帧。
-    convert 支持解析 `<track>` 的逐帧 shape，并把标注按 rgb_frame_index
-    扩散到复用同一张 RGB 的**全部事件窗**，得到全量真值。
-    CVAT 只导出关键帧时还有一层兜底插值。
+  * 全量真值口径（2026-12-30）：默认按 DVS 事件窗一窗一张，**拆多少个窗就标
+    多少个**，导出后 convert 只负责合并各段、坐标归一与显式全量覆盖，
+    **不做插值补全、不生成伪标注**；`window_group` 在 stride=1 时退化为单窗。
+    过去的 rgb 口径曾配合 CVAT 的 Track 插值把关键帧扩散到全部事件窗，
+    现已不作为默认（高速目标会滞后/错位）。
 
 回填时同一份标注会出两份：一份 DVS 网格坐标、一份 RGB 原生坐标（dvs_to_rgb 仿射）。
 
@@ -110,19 +110,21 @@ DEFAULT_GROUP_SIZE = 100
 # 柔性分段：尾段小于该阈值时并入前一个满段，避免出现「只有 1 帧」的任务包。
 # 与 group_size 组合的含义：单段最多允许 group_size + min_tail 帧（默认 110）。
 DEFAULT_MIN_TAIL = 10
-# 打包单位：rgb = 去重 RGB 画面（旧行为）；window = DVS 事件窗（每窗一张画布）
-DEFAULT_PACK_UNIT = "rgb"
+# 打包单位：window = DVS 事件窗（默认，每窗一张画布）；rgb = 去重 RGB 画面（旧口径）
+DEFAULT_PACK_UNIT = "window"
 VALID_PACK_UNITS = ("rgb", "window")
 # window 模式下「每 N 个事件窗抽一张」，1 = 每窗都打包
 DEFAULT_WINDOW_STRIDE = 1
 
 
 def normalize_pack_unit(value) -> str:
-    """命令行 / HTTP 传来的打包单位 -> 规范值，非法值一律退回 rgb（旧行为）。"""
+    """命令行 / HTTP 传来的打包单位 -> 规范值，非法值退回默认单位 window。"""
     v = str(value or "").strip().lower()
     if v in ("window", "windows", "dvs", "event", "events", "窗", "事件窗"):
         return "window"
-    return "rgb"
+    if v in ("rgb", "frame", "frames", "画面"):
+        return "rgb"
+    return DEFAULT_PACK_UNIT
 
 
 def segment_sizes(n: int, group_size: int = DEFAULT_GROUP_SIZE,
@@ -576,13 +578,22 @@ def compute_pack_plan(dataset: Path, seqs, ratio: float = DEFAULT_RATIO,
             "  按 rgb_frame_index 扩散到全部 %d 个事件窗，得到全量真值。\n"
             "  注意：约 %.2f 个事件窗共用一张图的标注，高速目标会滞后/错位。"
             % (n_unique_rgb, n_windows, windows_per_frame))
-    else:
+    elif stride == 1:
         tail = (
             "全量真值口径（ratio=1.0）：\n"
-            "  打包 %d 张画布（每窗一张，间隔 %d）→ CVAT Track 插值 → 导出后\n"
-            "  convert 用 window_group 把锚点窗的标注广播到它负责的连续事件窗，\n"
-            "  仍覆盖全部 %d 个事件窗；每帧覆盖 %.2f 个窗，精度 = %.1f ms。"
-            % (n_pack_total, stride, n_windows, windows_per_frame,
+            "  打包 %d 张画布 = 全部 %d 个事件窗一窗一张；拆多少个窗就标多少个。\n"
+            "  导出后 convert 只合并各段、按 mapping.csv 对回窗 ID 并显式覆盖\n"
+            "  每个事件窗（含空标注帧），不做插值补全、不广播、不生成伪标注。\n"
+            "  `window_group` 为单窗，真值时间精度 = 窗长 %.1f ms。"
+            % (n_pack_total, n_windows, wus / 1000.0))
+    else:
+        tail = (
+            "全量真值口径（ratio=1.0，抽窗间隔 %d）：\n"
+            "  打包 %d 张画布 → 导出后 convert 用 window_group 把锚点窗的标注\n"
+            "  复制到它负责的连续事件窗，仍覆盖全部 %d 个事件窗；\n"
+            "  每帧覆盖 %.2f 个窗，精度 = %.1f ms。⚠ 不推荐：一个框复制给\n"
+            "  多个窗会损失真值质量，高速目标应把抽窗间隔改回 1。"
+            % (stride, n_pack_total, n_windows, windows_per_frame,
                windows_per_frame * wus / 1000.0))
     formula = (
         head
@@ -639,6 +650,38 @@ def _ensure_size(img, w: int = DVS_W, h: int = DVS_H) -> np.ndarray:
 
 
 def _pack_readme(plan: dict, layout: str) -> str:
+    unit = plan.get("pack_unit") or DEFAULT_PACK_UNIT
+    stride = max(1, int(plan.get("window_stride") or 1))
+    if unit == "window" and stride == 1:
+        steps = (
+            "标注步骤（一窗一张 / 不做插值补全）\n"
+            "--------------------------------------\n"
+            "1. CVAT 新建「图片任务」，上传本 zip，帧数填 %d。\n"
+            "2. 每个事件窗一张画布：拆了多少个窗就如实标多少个，只在左侧 DVS 画框，\n"
+            "   右侧 RGB 仅作对照；不靠 Task mode / Track 插值补帧。\n"
+            "3. 导出选「CVAT for images 1.1」，把各段导出的 zip/xml 放同一目录。\n"
+            "4. 执行：\n"
+            "     python cvat_sync.py convert --dataset <数据集> \\\n"
+            "         --tasks <任务输出目录> --export <导出的 zip/xml>\n"
+            "   convert 合并各段、按 mapping.csv 对回图片名/窗 ID，并显式写出\n"
+            "   全部 %d 个事件窗（含空标注帧），不做插值补全、不生成伪标注。\n\n"
+            % (plan.get("n_frames_actual") or plan["n_pack"], plan["n_windows"]))
+    else:
+        steps = (
+            "标注步骤（抽窗间隔 > 1 或旧 RGB 口径，不推荐）\n"
+            "--------------------------------------\n"
+            "1. CVAT 新建「图片任务」，上传本 zip，帧数填 %d。\n"
+            "2. 高级配置里可把 Task mode 设为 Interpolation（有序序列）以用 Track。\n"
+            "3. 标注只在左侧 DVS 上画框，右侧 RGB 仅作对照。\n"
+            "4. 导出选「CVAT for images 1.1」，把各段导出的 zip/xml 放同一目录。\n"
+            "5. 执行：\n"
+            "     python cvat_sync.py convert --dataset <数据集> \\\n"
+            "         --tasks <任务输出目录> --export <导出的 zip/xml>\n"
+            "   convert 合并各段，并按 window_group 把标注复制到它负责的事件窗，\n"
+            "   覆盖全部 %d 个事件窗（复制，不是插值）。\n\n"
+            "⚠ 一个框复制给多个窗会损失真值质量；如需逐窗真值，请把打包单位设为\n"
+            "  DVS 事件窗、抽窗间隔设为 1 后重新打包。\n\n"
+            % (plan.get("n_frames_actual") or plan["n_pack"], plan["n_windows"]))
     return (
         "FuseLabel CVAT 任务说明\n"
         "======================\n\n"
@@ -654,26 +697,8 @@ def _pack_readme(plan: dict, layout: str) -> str:
            if layout == "side-by-side" else
            "左：RGB 主图画布 | 右：CVAT contextual image（related_images）面板。\n")
         + "\n"
-        "标注步骤（全量真值 / CVAT Track 插值）\n"
-        "--------------------------------------\n"
-        "1. CVAT 新建「图片任务」，上传本 zip，帧数填 %d。\n"
-        "2. 建任务的「高级配置」里把 Task mode 设为 Interpolation（有序序列），\n"
-        "   否则不能用 Track。CVAT v2.83 的 TaskMode.INTERPOLATION 对 images\n"
-        "   任务有效（后端 models.py 明确写着 ordered sequence）。\n"
-        "3. 标注时切到 Track 模式：只在关键帧画框/多边形，CVAT 自动把形状\n"
-        "   插值到中间每一帧，无需逐帧手标。\n"
-        "4. 导出选「CVAT for images 1.1」，导出文件里含 <track> 的逐帧 shape。\n"
-        "5. 执行：\n"
-        "     python cvat_sync.py convert --dataset <数据集> \\\n"
-        "         --tasks <任务输出目录> --export <导出的 zip/xml>\n"
-        "   convert 会解析 Track，并把标注按 window_group 扩散到全部 %d 个\n"
-        "   事件窗，输出 annotations/<seq>.json（DVS 坐标）与\n"
-        "   annotations/rgb/<seq>.json（RGB 原生坐标）两份全量真值。\n\n"
-        "说明：CVAT 若只导出关键帧（未展开插值帧），convert 会自动做一层线性\n"
-        "兜底插值，保证每张图都有标注。\n\n"
-        "打包单位：%s\n"
-        % (plan.get("n_frames_actual") or plan["n_pack"], plan["n_windows"],
-           plan["formula"].splitlines()[0])
+        + steps
+        + "打包单位：%s\n" % plan["formula"].splitlines()[0]
     )
 
 
@@ -1542,7 +1567,7 @@ def selftest_window_unit():
             None if panel is None else panel.shape
 
         # --- 计划层面 ---
-        p_rgb = compute_pack_plan(ds, [seq])
+        p_rgb = compute_pack_plan(ds, [seq], pack_unit="rgb")
         p_win = compute_pack_plan(ds, [seq], pack_unit="window")
         p_st2 = compute_pack_plan(ds, [seq], pack_unit="window", window_stride=2)
         assert p_rgb["n_pack"] == 3, p_rgb
@@ -2051,9 +2076,9 @@ def main():
                         "孤立任务包；0 = 关闭柔性分段）" % DEFAULT_MIN_TAIL)
     p.add_argument("--pack-unit", choices=list(VALID_PACK_UNITS),
                    default=DEFAULT_PACK_UNIT,
-                   help="打包单位：rgb=去重 RGB 画面（默认，旧行为）；"
-                        "window=每个 DVS 事件窗一张，左侧取该窗自己的事件帧，"
-                        "真值时间精度 = 窗长，适合高速目标")
+                   help="打包单位：window=每个 DVS 事件窗一张（默认），左侧取该窗"
+                        "自己的事件帧，真值时间精度 = 窗长，适合高速目标；"
+                        "rgb=去重 RGB 画面（旧口径，不推荐）")
     p.add_argument("--window-stride", type=int, default=DEFAULT_WINDOW_STRIDE,
                    help="仅 window 单位有效：每 N 个事件窗抽一张画布（默认 1，"
                         "即每窗都打包）；抽中的窗广播覆盖到下一个锚点之前，"
