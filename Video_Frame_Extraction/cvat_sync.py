@@ -168,6 +168,10 @@ def read_cvat_xml(path: Path):
          `<image id="N">`，`outside="1"` 表示该帧目标在画面外，跳过。
       3) zip 里的 annotations.xml
 
+    CVAT 2.x 的 images 任务导出可能**只有 `<track>` 没有 `<image>`**，此时
+    按导出包内图片文件名排序（配合 `meta/job/start_frame`）建立
+    `frame -> image_name` 映射，否则所有 Track 形状都会被丢弃。
+
     CVAT 的 `TaskMode.INTERPOLATION` 对 images 任务同样有效
     （后端 models.py: "task is an ordered sequence of MediaType elements"），
     所以多图任务也能用 Track。
@@ -197,25 +201,55 @@ def read_cvat_xml(path: Path):
               f"-> {len(merged)} 张图", flush=True)
         return merged
 
+    img_ext = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff")
+    media = []
     if path.suffix.lower() == ".zip":
         with zipfile.ZipFile(path) as z:
             names = [n for n in z.namelist() if n.endswith("annotations.xml")]
             if not names:
                 raise SystemExit(f"{path} 里没有 annotations.xml")
             data = z.read(names[0])
+            media = sorted(Path(n).name for n in z.namelist()
+                           if n.lower().endswith(img_ext))
         root = ET.fromstring(data)
     else:
         root = ET.parse(path).getroot()
+        # 单独传 xml 时，图片通常在同级 images/ 或 images/images/ 下
+        for d in (path.parent / "images", path.parent / "images" / "images"):
+            if d.is_dir():
+                media = sorted(p.name for p in d.iterdir()
+                               if p.suffix.lower() in img_ext and p.is_file())
+                if media:
+                    break
 
     images = root.findall("image")
     frame_to_name = {}
-    for idx, img in enumerate(images):
-        name = Path(img.get("name") or "").name
-        try:
-            fid = int(img.get("id"))
-        except (TypeError, ValueError):
-            fid = idx
-        frame_to_name[fid] = name
+    if images:
+        for idx, img in enumerate(images):
+            name = Path(img.get("name") or "").name
+            try:
+                fid = int(img.get("id"))
+            except (TypeError, ValueError):
+                fid = idx
+            frame_to_name[fid] = name
+    elif media:
+        # **CVAT 2.x 的 images 任务导出只有 <track>，没有 <image>**：
+        # box 的 frame 是任务内绝对帧号，与导出包里按文件名排序的图片一一对应。
+        # 不补这层映射会把所有 Track 形状丢弃（convert 静默得到 0 条标注）。
+        start = 0
+        job = root.find("./meta/job")
+        if job is not None:
+            try:
+                start = int(job.findtext("start_frame") or 0)
+            except (TypeError, ValueError):
+                start = 0
+        for idx, name in enumerate(media):
+            frame_to_name[start + idx] = name
+        print(f"[info] 导出无 <image> 元素：按包内 {len(media)} 张图片顺序映射 "
+              f"frame -> 图片名（start_frame={start}）", flush=True)
+    elif root.findall("track"):
+        print(f"[warn] {path.name} 只有 <track> 且找不到图片，Track 形状无法映射",
+              flush=True)
 
     out = {n: [] for n in frame_to_name.values()}
     for img in images:
@@ -603,35 +637,92 @@ def _lerp_shape(x, y, w):
     return out
 
 
-def interpolate_frame_shapes(ordered_names, shapes_by_name):
+def read_cvat_outside_frames(export: Path):
+    """CVAT 导出里 Track 的 `outside="1"` 帧号集合（目标在画面外的**硬边界**）。
+
+    这些帧表示「轨迹到此结束」，不能跨过去插值，否则会在目标缺席的帧上
+    凭空补出标注框。返回的是 CVAT 任务内绝对帧号。
+    """
+    import xml.etree.ElementTree as ET
+    export = Path(export)
+    if export.is_dir():
+        files = sorted(export.rglob("*.zip")) + sorted(export.rglob("*.xml"))
+    else:
+        files = [export]
+    out = set()
+    for f in files:
+        if f.suffix.lower() == ".zip":
+            with zipfile.ZipFile(f) as z:
+                root = None
+                for n in z.namelist():
+                    if n.endswith("annotations.xml"):
+                        root = ET.fromstring(z.read(n))
+                        break
+                if root is None:
+                    continue
+        elif f.suffix.lower() == ".xml":
+            root = ET.parse(f).getroot()
+        else:
+            continue
+        for tr in root.findall("track"):
+            for tag in ("polygon", "box", "points"):
+                for el in tr.findall(tag):
+                    if el.get("outside") == "1":
+                        try:
+                            out.add(int(el.get("frame")))
+                        except (TypeError, ValueError):
+                            pass
+    return out
+
+
+def interpolate_frame_shapes(ordered_names, shapes_by_name, boundaries=None):
     """CVAT 只导出 Track 关键帧时的兜底插值：把空缺帧补全。
 
-    返回 (补全后的 {name: shapes}, 补了几帧)。整段都没标注时不改动。
-    前后都有锚帧且形状结构一致 -> 逐点线性插值；否则复制最近的锚帧。
+    返回 (补全后的 {name: shapes}, 补了几帧)。
+
+    * 默认（无 `outside` 边界）沿用「复制最近锚帧」，兼容只有单个关键帧的
+      Track；一旦导出里出现轨迹终点边界，切到**严格模式**：只在两个锚帧
+      之间补，不向前/向后外推，也不跨界。
+    * `boundaries`（可选）：`outside="1"` 对应的图片名集合，是硬边界，
+      轨迹不能跨界插值；边界之间按段独立处理。
     """
     filled = {n: list(shapes_by_name.get(n) or []) for n in ordered_names}
-    anchors = [i for i, n in enumerate(ordered_names) if filled[n]]
-    if not anchors or len(anchors) == len(ordered_names):
-        return filled, 0
+    bounds = set(boundaries or ())
+    strict = bool(bounds)
+    # 按硬边界把序列拆成互不跨越的连续段
+    runs, cur = [], []
+    for n in ordered_names:
+        cur.append(n)
+        if n in bounds:
+            runs.append(cur)
+            cur = []
+    if cur:
+        runs.append(cur)
+
     n_filled = 0
-    for i, name in enumerate(ordered_names):
-        if filled[name]:
+    for run in runs:
+        anchors = [i for i, n in enumerate(run) if filled[n]]
+        if not anchors or len(anchors) == len(run):
             continue
-        prev = max((a for a in anchors if a < i), default=None)
-        nxt = min((a for a in anchors if a > i), default=None)
-        src = None
-        if prev is not None and nxt is not None:
-            a = filled[ordered_names[prev]]
-            b = filled[ordered_names[nxt]]
-            if _same_shape_layout(a, b):
-                w = (i - prev) / float(nxt - prev)
-                src = [_lerp_shape(x, y, w) for x, y in zip(a, b)]
-        if src is None:
-            ref = prev if prev is not None else nxt
-            src = copy.deepcopy(filled[ordered_names[ref]])
-        if src:
-            filled[name] = src
-            n_filled += 1
+        for i, name in enumerate(run):
+            if filled[name]:
+                continue
+            prev = max((a for a in anchors if a < i), default=None)
+            nxt = min((a for a in anchors if a > i), default=None)
+            if strict and (prev is None or nxt is None):
+                continue                  # 目标缺席区间：保持空标注
+            src = None
+            if prev is not None and nxt is not None:
+                a, b = filled[run[prev]], filled[run[nxt]]
+                if _same_shape_layout(a, b):
+                    w = (i - prev) / float(nxt - prev)
+                    src = [_lerp_shape(x, y, w) for x, y in zip(a, b)]
+            if src is None:
+                ref = prev if prev is not None else nxt
+                src = copy.deepcopy(filled[run[ref]])
+            if src:
+                filled[name] = src
+                n_filled += 1
     return filled, n_filled
 
 
@@ -988,11 +1079,23 @@ def convert(dataset: Path, tasks: Path, export: Path, out: Path,
         by_task = {}
         for n in ordered:
             by_task.setdefault(maps[n].get("task_name") or "_", []).append(n)
+        # outside="1" 的帧是轨迹终点，转成图片名作为插值的硬边界
+        outside = read_cvat_outside_frames(export)
+        boundaries = set()
+        for n, row in maps.items():
+            try:
+                gf = int(row.get("global_frame") or -1)
+            except (TypeError, ValueError):
+                gf = -1
+            if gf in outside:
+                boundaries.add(n)
+        if boundaries:
+            print(f"[info] Track 终点边界 {len(boundaries)} 帧：不跨越插值", flush=True)
         filled_total = 0
         for _tk, names in by_task.items():
             # 注意：interpolate_frame_shapes 只返回本组的帧，**不能**用它整体
             # 替换 frames，否则其它段的帧会被丢掉。逐组回填即可。
-            sub, n_filled = interpolate_frame_shapes(names, frames)
+            sub, n_filled = interpolate_frame_shapes(names, frames, boundaries)
             for _k, _v in sub.items():
                 frames[_k] = _v
             filled_total += n_filled
@@ -1224,6 +1327,7 @@ def selftest():
     selftest_pack_name()
     selftest_segment()
     selftest_flex_segment()
+    selftest_export_no_image()
     print("selftest OK")
 
 
@@ -1396,6 +1500,35 @@ def selftest_flex_segment():
             for row in csv.DictReader(f):
                 covered.update(x for x in row["window_group"].split("|") if x)
         assert len(covered) == n, len(covered)                 # 全量真值不打折
+
+
+def selftest_export_no_image():
+    """CVAT 2.x 只有 <track> 没有 <image> 的导出：形状必须能映射回图片名。"""
+    import tempfile, zipfile
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        names = [f"{i:06d}__SEQ_E__{i:06d}.jpg" for i in range(4)]
+        xml = ('<?xml version="1.0" encoding="utf-8"?>\n<annotations>'
+               '<version>1.1</version><meta><job><size>4</size>'
+               '<mode>annotation</mode><start_frame>0</start_frame></job></meta>'
+               '<track id="0" label="UAV">'
+               '<box frame="1" keyframe="1" outside="0" xtl="10" ytl="10" '
+               'xbr="20" ybr="20"></box>'
+               '<box frame="2" keyframe="1" outside="1" xtl="11" ytl="11" '
+               'xbr="21" ybr="21"></box></track></annotations>')
+        z = td / "export.zip"
+        with zipfile.ZipFile(z, "w") as f:
+            f.writestr("annotations.xml", xml)
+            for n in names:
+                f.writestr("images/images/" + n, b"x")
+        d = read_cvat_xml(z)
+        assert set(d) == set(names), d
+        assert d[names[1]][0]["bbox"] == [10.0, 10.0, 20.0, 20.0], d[names[1]]
+        assert not d[names[0]] and not d[names[2]] and not d[names[3]]
+        assert read_cvat_outside_frames(z) == {2}
+        # 不跨越轨迹终点、也不往后外推（目标离场帧保持空标注）
+        filled, n_filled = interpolate_frame_shapes(names, d, {names[2]})
+        assert n_filled == 0 and not filled[names[3]], (filled, n_filled)
 
 
 def selftest_track():
